@@ -292,6 +292,18 @@ namespace Singularity.Apps.Maps {
                         warning ("together: %s", e.message);
                     }
                 });
+            }, () => {
+                t.session.create_link.begin (together_view_only, (obj, res) => {
+                    try {
+                        Singularity.Collab.Client.show_link (together_bubble, t.session.create_link.end (res));
+                        if (together == null) {
+                            together_pending = null;
+                            attach_together (t);
+                        }
+                    } catch (Error e) {
+                        warning ("together: %s", e.message);
+                    }
+                });
             });
         }
 
