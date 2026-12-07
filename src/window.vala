@@ -28,6 +28,12 @@ namespace Singularity.Apps.Maps {
         private string panel_query = "";
         private string panel_message = "";
         private Gee.List<Place> results = new Gee.ArrayList<Place> ();
+        private PlanTogether? together = null;
+        private PlanTogether? together_pending = null;
+        private bool together_view_only = false;
+        private Button together_bubble;
+        private bool applying_route = false;
+        private uint view_timeout = 0;
 
         public MapsWindow (MapsApp app) {
             Object (application: app);
@@ -123,11 +129,13 @@ namespace Singularity.Apps.Maps {
             add_bubble_icon ("maps-directions-symbolic", _("Directions"), () => open_route (null, null));
             fav_bubble = add_bubble_icon ("starred-symbolic", _("Favorite Places"), () => show_favorites ());
             layers_bubble = add_bubble_icon ("maps-layers-symbolic", _("Map Type"), () => show_layers ());
+            together_bubble = add_bubble_icon ("system-users-symbolic", _("Plan Together"), () => show_together_menu ());
             install_actions ();
 
             map.point_selected.connect ((lat, lon, x, y) => what_is_here (lat, lon));
             map.marker_selected.connect ((p) => show_place (p, false));
             map.moved.connect (schedule_save);
+            map.moved.connect (schedule_view);
             close_request.connect (() => {
                 save_state ();
                 return false;
@@ -239,6 +247,179 @@ namespace Singularity.Apps.Maps {
 
         private void update_attribution () {
             attribution.label = "<a href=\"https://www.openstreetmap.org/copyright\">%s</a>".printf (Markup.escape_text (map.tiles.source.attribution));
+        }
+
+        private void show_together_menu () {
+            var menu = new ContextMenu (overlay);
+            Graphene.Rect bounds;
+            if (together_bubble.compute_bounds (overlay, out bounds)) {
+                var rect = Gdk.Rectangle ();
+                rect.x = (int) bounds.origin.x;
+                rect.y = (int) bounds.origin.y;
+                rect.width = (int) bounds.size.width;
+                rect.height = (int) bounds.size.height;
+                menu.pointing_to = rect;
+            }
+            menu.position = PositionType.BOTTOM;
+            if (together != null) {
+                menu.add_item (_("Shared Plan"), "mark-location-symbolic", () => show_plan ());
+                foreach (string name in together.session.people) {
+                    string who = name;
+                    menu.add_item (_("Go to %s's View").printf (who), "avatar-default-symbolic", () => {
+                        var peer = together != null ? together.peer (who) : null;
+                        if (peer != null) map.fly_to (peer.lat, peer.lon, double.max (map.zoom, 12));
+                    });
+                }
+                if (together.hosting) menu.add_item (_("Invite More People…"), "system-users-symbolic", () => invite_together ());
+                menu.add_item (_("Stop Planning Together"), "process-stop-symbolic", () => stop_together ());
+            } else {
+                menu.add_item (_("Plan Together…"), "system-users-symbolic", () => start_together (false));
+                menu.add_item (_("Plan Together to View…"), "system-users-symbolic", () => start_together (true));
+            }
+            menu.closed.connect (() => Idle.add (() => {
+                menu.unparent ();
+                return Source.REMOVE;
+            }));
+            menu.popup ();
+        }
+
+        private void start_together (bool view_only) {
+            var t = new PlanTogether (_("Trip Plan"), true);
+            if (origin != null || destination != null) t.set_route (origin, destination, mode);
+            together_pending = t;
+            together_view_only = view_only;
+            invite_together ();
+        }
+
+        private void invite_together () {
+            var t = together ?? together_pending;
+            if (t == null) return;
+            Singularity.Collab.Client.pick (together_bubble, true, (person) => {
+                t.session.share_with.begin (person, together_view_only, (obj, res) => {
+                    try {
+                        t.session.share_with.end (res);
+                        if (together == null) {
+                            together_pending = null;
+                            attach_together (t);
+                        }
+                    } catch (Error e) {
+                        warning ("together: %s", e.message);
+                    }
+                });
+            });
+        }
+
+        public void attach_together (PlanTogether t) {
+            together = t;
+            map.peers = t.peer_views ();
+            t.people_changed.connect (() => map.queue_draw ());
+            t.places_changed.connect (() => {
+                if (panel_kind == "plan") show_plan ();
+                else if (panel_kind == "place" && map.pin != null) show_place (map.pin, false);
+            });
+            t.route_changed.connect (follow_shared_route);
+            t.ended.connect (() => {
+                if (together == t) drop_together ();
+            });
+            together_bubble.add_css_class ("accent");
+            send_view ();
+            if (!t.hosting) {
+                if (t.has_route ()) follow_shared_route ();
+                else show_plan ();
+            }
+        }
+
+        private void drop_together () {
+            together = null;
+            map.peers = null;
+            map.queue_draw ();
+            together_bubble.remove_css_class ("accent");
+            if (panel_kind == "plan") hide_panel ();
+        }
+
+        private void stop_together () {
+            if (together == null) return;
+            var t = together;
+            drop_together ();
+            t.stop.begin ();
+        }
+
+        private void schedule_view () {
+            if (together == null || view_timeout != 0) return;
+            view_timeout = Timeout.add (250, () => {
+                view_timeout = 0;
+                send_view ();
+                return Source.REMOVE;
+            });
+        }
+
+        private void send_view () {
+            if (together == null) return;
+            double lat, lon;
+            map.center (out lat, out lon);
+            together.show_view (lat, lon, map.zoom);
+        }
+
+        private void follow_shared_route () {
+            if (together == null) return;
+            var from = together.route_place ("from");
+            var to = together.route_place ("to");
+            if (from == null && to == null) return;
+            applying_route = true;
+            origin = from;
+            destination = to;
+            mode = together.route_mode ();
+            build_route_panel ();
+            compute_route ();
+            applying_route = false;
+        }
+
+        private void show_plan () {
+            if (together == null) return;
+            panel_kind = "plan";
+            clear_panel ();
+            panel.append (panel_header (_("Shared Plan")));
+            Gee.Map<string, string> by;
+            var list = together.places (out by);
+            if (list.size == 0) {
+                panel.append (status (together.read_only
+                    ? _("Places added to the plan appear here.")
+                    : _("Open a place and choose Add to Plan. Everyone planning with you sees it here.")));
+                map.markers.clear ();
+                map.queue_draw ();
+                show_panel ();
+                return;
+            }
+            var box = new ListBox ();
+            box.add_css_class ("maps-results");
+            box.selection_mode = SelectionMode.NONE;
+            map.markers.clear ();
+            foreach (var p in list) {
+                map.markers.add (p);
+                var row = new ListBoxRow ();
+                var inner = new Box (Orientation.HORIZONTAL, 10);
+                inner.append (new Image.from_icon_name ("mark-location-symbolic"));
+                var texts = new Box (Orientation.VERTICAL, 2);
+                var name = new Label (p.name);
+                name.xalign = 0;
+                name.add_css_class ("heading");
+                texts.append (name);
+                string who = by[p.key ()] ?? "";
+                var d = new Label (who != "" ? _("Added by %s").printf (who) : p.detail);
+                d.xalign = 0;
+                d.ellipsize = Pango.EllipsizeMode.END;
+                d.add_css_class ("dim-label");
+                d.add_css_class ("caption");
+                texts.append (d);
+                inner.append (texts);
+                row.child = inner;
+                row.set_data<Place> ("place", p);
+                box.append (row);
+            }
+            box.row_activated.connect ((row) => show_place (row.get_data<Place> ("place"), true));
+            panel.append (box);
+            map.queue_draw ();
+            show_panel ();
         }
 
         private void clear_panel () {
@@ -478,6 +659,20 @@ namespace Singularity.Apps.Maps {
                 show_place (p, false);
             });
             actions.append (star);
+            if (together != null && !together.read_only) {
+                bool planned = together.has_place (p);
+                var plan = new Button.from_icon_name (planned ? "list-remove-symbolic" : "list-add-symbolic");
+                plan.add_css_class ("maps-round");
+                plan.tooltip_text = planned ? _("Remove from Plan") : _("Add to Plan");
+                plan.update_property (AccessibleProperty.LABEL, plan.tooltip_text, -1);
+                plan.clicked.connect (() => {
+                    if (together == null) return;
+                    if (together.has_place (p)) together.remove_place (p);
+                    else together.add_place (p, Environment.get_real_name ());
+                    show_place (p, false);
+                });
+                actions.append (plan);
+            }
             var share = new Button.from_icon_name ("send-to-symbolic");
             share.add_css_class ("maps-round");
             share.tooltip_text = _("Copy Link");
@@ -714,6 +909,7 @@ namespace Singularity.Apps.Maps {
 
         private void compute_route () {
             if (route_results == null) return;
+            if (together != null && !applying_route && !together.read_only) together.set_route (origin, destination, mode);
             Widget? c;
             while ((c = route_results.get_first_child ()) != null) route_results.remove (c);
             if (origin == null || destination == null) {

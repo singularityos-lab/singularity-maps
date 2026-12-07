@@ -149,6 +149,7 @@ namespace Singularity.Apps.Maps {
         public double location_lon = double.NAN;
         public double location_accuracy;
         public Gee.ArrayList<Place> markers = new Gee.ArrayList<Place> ();
+        public Gee.Collection<PeerView>? peers = null;
 
         private double drag_cx;
         private double drag_cy;
@@ -569,6 +570,7 @@ namespace Singularity.Apps.Maps {
             }
             foreach (var m in markers) draw_pin (cr, m, false, accent);
             if (pin != null) draw_pin (cr, pin, true, accent);
+            if (peers != null) foreach (var peer in peers) draw_peer (cr, peer);
             draw_scale (cr, w, h);
         }
 
@@ -605,6 +607,37 @@ namespace Singularity.Apps.Maps {
             cr.set_source_rgb (1, 1, 1);
             cr.fill ();
             cr.restore ();
+        }
+
+        private void draw_peer (Cairo.Context cr, PeerView peer) {
+            double x, y;
+            to_screen (peer.lat, peer.lon, out x, out y);
+            var c = peer.color;
+            cr.arc (x, y, 18, 0, 2 * Math.PI);
+            cr.set_source_rgba (c.red, c.green, c.blue, 0.18);
+            cr.fill_preserve ();
+            cr.set_source_rgba (c.red, c.green, c.blue, 0.9);
+            cr.set_line_width (2.5);
+            cr.stroke ();
+            var layout = create_pango_layout (peer.name);
+            var fd = new Pango.FontDescription ();
+            fd.set_family ("Sans");
+            fd.set_weight (Pango.Weight.BOLD);
+            fd.set_absolute_size (11 * Pango.SCALE);
+            layout.set_font_description (fd);
+            int lw, lh;
+            layout.get_pixel_size (out lw, out lh);
+            double bx = x + 14, by = y - 30, bw = lw + 12, bh = lh + 6;
+            double r = bh / 2;
+            cr.new_sub_path ();
+            cr.arc (bx + bw - r, by + r, r, -Math.PI / 2, Math.PI / 2);
+            cr.arc (bx + r, by + r, r, Math.PI / 2, 3 * Math.PI / 2);
+            cr.close_path ();
+            cr.set_source_rgba (c.red, c.green, c.blue, 1);
+            cr.fill ();
+            cr.set_source_rgb (1, 1, 1);
+            cr.move_to (bx + 6, by + 3);
+            Pango.cairo_show_layout (cr, layout);
         }
 
         private void draw_scale (Cairo.Context cr, int w, int h) {

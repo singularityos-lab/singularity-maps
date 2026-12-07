@@ -31,7 +31,7 @@ resources = gnome.compile_resources(
 )
 
 executable('singularity-maps',
-  files('src/geo.vala', 'src/services.vala', 'src/mapview.vala', 'src/search.vala', 'src/window.vala', 'src/travel_bus.vala', 'src/app.vala', 'src/agent_intents.vala') + [resources],
+  files('src/geo.vala', 'src/services.vala', 'src/mapview.vala', 'src/search.vala', 'src/window.vala', 'src/travel_bus.vala', 'src/together.vala', 'src/collab_bus.vala', 'src/app.vala', 'src/agent_intents.vala') + [resources],
   dependencies: [gtk_dep, gee_dep, soup_dep, json_dep, posix_dep, math_dep, libsingularity_dep],
   install: true
 )
@@ -57,6 +57,7 @@ configure_file(
 )
 
 install_data('data/capabilities/dev.sinty.Maps1.ini',
+  'data/capabilities/dev.sinty.Collab.Map1.ini',
   install_dir: get_option('datadir') / 'singularity' / 'capabilities'
 )
 
