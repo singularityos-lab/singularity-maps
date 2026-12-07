@@ -250,17 +250,7 @@ namespace Singularity.Apps.Maps {
         }
 
         private void show_together_menu () {
-            var menu = new ContextMenu (overlay);
-            Graphene.Rect bounds;
-            if (together_bubble.compute_bounds (overlay, out bounds)) {
-                var rect = Gdk.Rectangle ();
-                rect.x = (int) bounds.origin.x;
-                rect.y = (int) bounds.origin.y;
-                rect.width = (int) bounds.size.width;
-                rect.height = (int) bounds.size.height;
-                menu.pointing_to = rect;
-            }
-            menu.position = PositionType.BOTTOM;
+            var menu = bubble_context_menu (together_bubble);
             if (together != null) {
                 menu.add_item (_("Shared Plan"), "mark-location-symbolic", () => show_plan ());
                 foreach (string name in together.session.people) {
@@ -276,10 +266,6 @@ namespace Singularity.Apps.Maps {
                 menu.add_item (_("Plan Together…"), "system-users-symbolic", () => start_together (false));
                 menu.add_item (_("Plan Together to View…"), "system-users-symbolic", () => start_together (true));
             }
-            menu.closed.connect (() => Idle.add (() => {
-                menu.unparent ();
-                return Source.REMOVE;
-            }));
             menu.popup ();
         }
 
