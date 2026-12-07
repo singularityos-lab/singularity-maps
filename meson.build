@@ -7,7 +7,7 @@ i18n = import('i18n')
 add_project_arguments('-DGETTEXT_PACKAGE="singularity-maps"', language: 'c')
 subdir('po')
 
-gtk_dep   = dependency('gtk4')
+gtk_dep   = dependency('sit-1')
 gee_dep   = dependency('gee-0.8')
 soup_dep  = dependency('libsoup-3.0')
 json_dep  = dependency('json-glib-1.0')
