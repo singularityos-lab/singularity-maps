@@ -381,7 +381,7 @@ namespace Singularity.Apps.Maps {
             var list = together.places (out by);
             if (list.size == 0) {
                 panel.append (status (together.read_only
-                    ? _("Places added to the plan appear here.")
+                    ? _("Empty plan.")
                     : _("Open a place and choose Add to Plan. Everyone planning with you sees it here.")));
                 map.markers.clear ();
                 map.queue_draw ();
@@ -757,7 +757,7 @@ namespace Singularity.Apps.Maps {
                 wp.is_section = true;
                 wp.embedded = true;
                 wp.title = _("Favorite Places");
-                wp.subtitle = _("Places you mark with the star appear here");
+                wp.subtitle = _("No starred places");
                 wp.add_action ("system-search", _("Search for a Place"), _("Find a town, an address or a shop"), () => search.grab_focus_entry ());
                 wp.add_action ("find-location", _("Show My Location"), _("Center the map where you are"), () => locate ());
                 panel.append (wp);
@@ -911,7 +911,7 @@ namespace Singularity.Apps.Maps {
             Widget? c;
             while ((c = route_results.get_first_child ()) != null) route_results.remove (c);
             if (origin == null || destination == null) {
-                route_results.append (status (_("Choose where you start and where you are going. You can also right-click the map.")));
+                route_results.append (status (_("Set start and destination, or right-click the map.")));
                 return;
             }
             var spin = new Spinner ();
