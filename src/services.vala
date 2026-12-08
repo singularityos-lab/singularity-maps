@@ -392,7 +392,7 @@ namespace Singularity.Apps.Maps {
                 timed_out = true;
                 if (!done) {
                     done = true;
-                    failure = new IOError.TIMED_OUT (_("Your location could not be found."));
+                    failure = new IOError.TIMED_OUT (_("Couldn't find your location."));
                     Idle.add ((owned) callback);
                 }
                 return Source.REMOVE;
