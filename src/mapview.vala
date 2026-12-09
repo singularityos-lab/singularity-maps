@@ -28,7 +28,7 @@ namespace Singularity.Apps.Maps {
 
     public class TileCache : Object {
         private Soup.Session session;
-        private Gee.HashMap<string, Gdk.Texture> memory = new Gee.HashMap<string, Gdk.Texture> ();
+        private Gee.HashMap<string, Sit.Texture> memory = new Gee.HashMap<string, Sit.Texture> ();
         private Gee.LinkedList<string> order = new Gee.LinkedList<string> ();
         private Gee.HashSet<string> pending = new Gee.HashSet<string> ();
         private Gee.HashSet<string> failed = new Gee.HashSet<string> ();
@@ -42,7 +42,7 @@ namespace Singularity.Apps.Maps {
         public TileCache (TileSource source) {
             this.source = source;
             session = (Soup.Session) Object.new (typeof (Soup.Session), "max-conns", 8, "user-agent", "SingularityMaps/0.1 (+https://github.com/singularityos-lab)");
-            dir = Path.build_filename (Environment.get_user_cache_dir (), "singularity-maps", "tiles");
+            dir = GLib.Path.build_filename (Environment.get_user_cache_dir (), "singularity-maps", "tiles");
         }
 
         public void set_source (TileSource s) {
@@ -57,11 +57,11 @@ namespace Singularity.Apps.Maps {
             return "%s/%d/%d/%d".printf (source.id, z, x, y);
         }
 
-        public Gdk.Texture? peek (int z, int x, int y) {
+        public Sit.Texture? peek (int z, int x, int y) {
             return memory[key (z, x, y)];
         }
 
-        public Gdk.Texture? get_tile (int z, int x, int y) {
+        public Sit.Texture? get_tile (int z, int x, int y) {
             string k = key (z, x, y);
             var t = memory[k];
             if (t != null) {
@@ -82,7 +82,7 @@ namespace Singularity.Apps.Maps {
             queue.clear ();
         }
 
-        private void remember (string k, Gdk.Texture t) {
+        private void remember (string k, Sit.Texture t) {
             memory[k] = t;
             order.add (k);
             while (order.size > 600) {
@@ -105,13 +105,13 @@ namespace Singularity.Apps.Maps {
 
         private async void fetch (string k) {
             string[] p = k.split ("/");
-            string path = Path.build_filename (dir, p[0], p[1], p[2], p[3] + ".png");
+            string path = GLib.Path.build_filename (dir, p[0], p[1], p[2], p[3] + ".png");
             var file = File.new_for_path (path);
             try {
                 var info = yield file.query_info_async ("time::modified", FileQueryInfoFlags.NONE);
                 var age = new DateTime.now_utc ().difference (info.get_modification_date_time ());
                 var bytes = (yield file.load_bytes_async (null, null));
-                var tex = Gdk.Texture.from_bytes (bytes);
+                var tex = Sit.Texture.from_bytes (bytes);
                 remember (k, tex);
                 pending.remove (k);
                 tile_ready ();
@@ -127,9 +127,9 @@ namespace Singularity.Apps.Maps {
                     pending.remove (k);
                     return;
                 }
-                var tex = Gdk.Texture.from_bytes (bytes);
+                var tex = Sit.Texture.from_bytes (bytes);
                 remember (k, tex);
-                DirUtils.create_with_parents (Path.get_dirname (path), 0755);
+                DirUtils.create_with_parents (GLib.Path.get_dirname (path), 0755);
                 yield file.replace_contents_async (bytes.get_data (), null, false, FileCreateFlags.REPLACE_DESTINATION, null, null);
                 tile_ready ();
             } catch (Error e) {
@@ -212,7 +212,7 @@ namespace Singularity.Apps.Maps {
                     last_dx = last_dy = 0;
                     return;
                 }
-                if (n == 2 && click.get_current_button () == Gdk.BUTTON_PRIMARY) {
+                if (n == 2 && click.get_current_button () == Sit.BUTTON_PRIMARY) {
                     animate_zoom (Math.round (zoom) + 1, x, y);
                     return;
                 }
@@ -224,10 +224,10 @@ namespace Singularity.Apps.Maps {
                         return;
                     }
                 }
-                if (click.get_current_button () == Gdk.BUTTON_SECONDARY || n == 1) {
+                if (click.get_current_button () == Sit.BUTTON_SECONDARY || n == 1) {
                     double lat, lon;
                     to_geo (x, y, out lat, out lon);
-                    if (click.get_current_button () == Gdk.BUTTON_SECONDARY) point_selected (lat, lon, x, y);
+                    if (click.get_current_button () == Sit.BUTTON_SECONDARY) point_selected (lat, lon, x, y);
                 }
             });
             add_controller (click);
@@ -247,7 +247,7 @@ namespace Singularity.Apps.Maps {
             add_controller (scroll);
             var smooth = new EventControllerScroll (EventControllerScrollFlags.BOTH_AXES);
             smooth.scroll.connect ((dx, dy) => {
-                if (smooth.get_unit () == Gdk.ScrollUnit.WHEEL) return false;
+                if (smooth.get_unit () == Sit.ScrollUnit.WHEEL) return false;
                 set_zoom_at (zoom - dy * 0.01, pointer_x, pointer_y);
                 return true;
             });
@@ -271,17 +271,17 @@ namespace Singularity.Apps.Maps {
             keys.key_pressed.connect ((keyval, code, state) => {
                 double step = 120;
                 switch (keyval) {
-                    case Gdk.Key.Left: pan (-step, 0); return true;
-                    case Gdk.Key.Right: pan (step, 0); return true;
-                    case Gdk.Key.Up: pan (0, -step); return true;
-                    case Gdk.Key.Down: pan (0, step); return true;
-                    case Gdk.Key.plus:
-                    case Gdk.Key.equal:
-                    case Gdk.Key.KP_Add:
+                    case Sit.Key.Left: pan (-step, 0); return true;
+                    case Sit.Key.Right: pan (step, 0); return true;
+                    case Sit.Key.Up: pan (0, -step); return true;
+                    case Sit.Key.Down: pan (0, step); return true;
+                    case Sit.Key.plus:
+                    case Sit.Key.equal:
+                    case Sit.Key.KP_Add:
                         zoom_in ();
                         return true;
-                    case Gdk.Key.minus:
-                    case Gdk.Key.KP_Subtract:
+                    case Sit.Key.minus:
+                    case Sit.Key.KP_Subtract:
                         zoom_out ();
                         return true;
                 }
@@ -468,7 +468,7 @@ namespace Singularity.Apps.Maps {
 
         public override void snapshot (Snapshot snap) {
             int w = get_width (), h = get_height ();
-            var bg = Gdk.RGBA ();
+            var bg = Sit.RGBA ();
             bg.parse ("#e8e4dc");
             snap.append_color (bg, Graphene.Rect ().init (0, 0, w, h));
             int z = (int) Math.floor (zoom + 0.0001);
@@ -502,7 +502,7 @@ namespace Singularity.Apps.Maps {
                 var rect = Graphene.Rect ().init ((float) Math.floor (sx), (float) Math.floor (sy), (float) Math.ceil (tsize + 0.5), (float) Math.ceil (tsize + 0.5));
                 var tex = tiles.get_tile (z, wx, ty);
                 if (tex != null) {
-                    snap.append_scaled_texture (tex, Gsk.ScalingFilter.LINEAR, rect);
+                    snap.append_scaled_texture (tex, Sit.ScalingFilter.LINEAR, rect);
                     continue;
                 }
                 for (int up = 1; up <= 4 && z - up >= 0; up++) {
@@ -514,7 +514,7 @@ namespace Singularity.Apps.Maps {
                     snap.save ();
                     snap.push_clip (rect);
                     var big = Graphene.Rect ().init ((float) (rect.origin.x - ox * tsize / sub), (float) (rect.origin.y - oy * tsize / sub), (float) (tsize * f), (float) (tsize * f));
-                    snap.append_scaled_texture (parent, Gsk.ScalingFilter.LINEAR, big);
+                    snap.append_scaled_texture (parent, Sit.ScalingFilter.LINEAR, big);
                     snap.pop ();
                     snap.restore ();
                     break;
@@ -525,7 +525,7 @@ namespace Singularity.Apps.Maps {
         }
 
         private void draw_overlay (Cairo.Context cr, int w, int h) {
-            var accent = Gdk.RGBA ();
+            var accent = Sit.RGBA ();
             if (!get_style_context ().lookup_color ("accent_bg_color", out accent)) accent.parse ("#3584e4");
             if (route != null && route.length >= 4) {
                 cr.new_path ();
@@ -574,7 +574,7 @@ namespace Singularity.Apps.Maps {
             draw_scale (cr, w, h);
         }
 
-        private void draw_pin (Cairo.Context cr, Place p, bool big, Gdk.RGBA accent) {
+        private void draw_pin (Cairo.Context cr, Place p, bool big, Sit.RGBA accent) {
             double x, y;
             to_screen (p.lat, p.lon, out x, out y);
             double r = big ? 12 : 8;

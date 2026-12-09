@@ -41,7 +41,7 @@ namespace Singularity.Apps.Maps {
             set_default_size (1180, 800);
             set_title (_("Maps"));
             favorites = app.favorites;
-            state_path = Path.build_filename (Environment.get_user_config_dir (), "singularity", "maps.ini");
+            state_path = GLib.Path.build_filename (Environment.get_user_config_dir (), "singularity", "maps.ini");
             var sources = TileSource.all ();
             string layer = "osm";
             try {
@@ -142,12 +142,12 @@ namespace Singularity.Apps.Maps {
             });
             var keys = new EventControllerKey ();
             keys.key_pressed.connect ((keyval, code, st) => {
-                bool ctrl = (st & Gdk.ModifierType.CONTROL_MASK) != 0;
-                if (ctrl && keyval == Gdk.Key.f) {
+                bool ctrl = (st & Sit.ModifierType.CONTROL_MASK) != 0;
+                if (ctrl && keyval == Sit.Key.f) {
                     search.grab_focus_entry ();
                     return true;
                 }
-                if (keyval == Gdk.Key.Escape && panel_reveal.reveal_child) {
+                if (keyval == Sit.Key.Escape && panel_reveal.reveal_child) {
                     hide_panel ();
                     return true;
                 }
@@ -238,7 +238,7 @@ namespace Singularity.Apps.Maps {
             state.set_double ("View", "lon", lon);
             state.set_double ("View", "zoom", map.zoom);
             state.set_string ("View", "layer", map.tiles.source.id);
-            DirUtils.create_with_parents (Path.get_dirname (state_path), 0700);
+            DirUtils.create_with_parents (GLib.Path.get_dirname (state_path), 0700);
             try {
                 state.save_to_file (state_path);
             } catch (Error e) {
@@ -729,7 +729,7 @@ namespace Singularity.Apps.Maps {
             var menu = new ContextMenu (overlay);
             Graphene.Rect bounds;
             if (layers_bubble.compute_bounds (overlay, out bounds)) {
-                var rect = Gdk.Rectangle ();
+                var rect = Sit.Rectangle ();
                 rect.x = (int) bounds.origin.x;
                 rect.y = (int) bounds.origin.y;
                 rect.width = (int) bounds.size.width;

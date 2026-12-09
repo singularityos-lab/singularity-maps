@@ -4,7 +4,7 @@ namespace Singularity.Apps.Maps {
         public string name;
         public double lat;
         public double lon;
-        public Gdk.RGBA color;
+        public Sit.RGBA color;
     }
 
     public class PlanTogether : Object {
