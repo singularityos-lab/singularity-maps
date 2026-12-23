@@ -5,6 +5,8 @@ import sinty.collections as col
 import std.fs
 import texts
 
+fn expect(held bool, what String) void { if !held { fail(what) } }
+
 fn placesAnswer() String {
     "{\"features\":[{\"geometry\":{\"coordinates\":[9.19,45.4642],\"type\":\"Point\"},\"type\":\"Feature\",\"properties\":{\"osm_typ" +
     "e\":\"R\",\"osm_id\":44915,\"extent\":[9.04,45.54,9.28,45.38],\"country\":\"Italia\",\"osm_key\":\"place\",\"city\":\"Milano\",\"o" +
@@ -34,44 +36,44 @@ fn holds(value String, part String) bool { texts.Cut(value, part).Found }
 test "/maps/geo" {
     const x = longitudeToX(9.19, 12.0)
     const y = latitudeToY(45.4642, 12.0)
-    assert(close(xToLongitude(x, 12.0), 9.19, 0.000000001))
-    assert(close(yToLatitude(y, 12.0), 45.4642, 0.000000001))
-    assert(reals.Floor(x / tileSide()) == 2152.0 && reals.Floor(y / tileSide()) == 1465.0)
-    assert(close(groundDistance(45.4642, 9.19, 41.9028, 12.4964), 477000.0, 3000.0))
-    const comma = parseCoordinates("45.46, 9.19") else { panic("a pair with a comma is not read") }
-    assert(comma.latitude == 45.46 && comma.longitude == 9.19)
-    const blank = parseCoordinates("-33.86 151.21") else { panic("a pair with a space is not read") }
-    assert(blank.latitude == -33.86)
-    assert(parseCoordinates("95, 10").IsNone())
-    assert(parseCoordinates("Milano").IsNone())
+    expect(close(xToLongitude(x, 12.0), 9.19, 0.000000001), "close(xToLongitude(x, 12.0), 9.19, 0.000000001)")
+    expect(close(yToLatitude(y, 12.0), 45.4642, 0.000000001), "close(yToLatitude(y, 12.0), 45.4642, 0.000000001)")
+    expect(reals.Floor(x / tileSide()) == 2152.0 && reals.Floor(y / tileSide()) == 1465.0, "reals.Floor(x / tileSide()) == 2152.0 && reals.Floor(y / tileSide()) == 1465.0")
+    expect(close(groundDistance(45.4642, 9.19, 41.9028, 12.4964), 477000.0, 3000.0), "close(groundDistance(45.4642, 9.19, 41.9028, 12.4964), 477000.0, 3000.0)")
+    const comma = parseCoordinates("45.46, 9.19") else { fail("a pair with a comma is not read") }
+    expect(comma.latitude == 45.46 && comma.longitude == 9.19, "comma.latitude == 45.46 && comma.longitude == 9.19")
+    const blank = parseCoordinates("-33.86 151.21") else { fail("a pair with a space is not read") }
+    expect(blank.latitude == -33.86, "blank.latitude == -33.86")
+    expect(parseCoordinates("95, 10").IsNone(), "parseCoordinates('95, 10').IsNone()")
+    expect(parseCoordinates("Milano").IsNone(), "parseCoordinates('Milano').IsNone()")
 }
 
 test "/maps/photon" {
     const list = parseSearch(placesAnswer())
-    assert(list.Len() == 2)
+    expect(list.Len() == 2, "list.Len() == 2")
     const first = col.At(list, 0)
-    assert(first.name == "Milano" && first.detail == "Lombardia, Italia")
-    assert(first.extent.IsSome())
+    expect(first.name == "Milano" && first.detail == "Lombardia, Italia", "first.name == 'Milano' && first.detail == 'Lombardia, Italia'")
+    expect(first.extent.IsSome(), "first.extent.IsSome()")
     const second = col.At(list, 1)
-    assert(second.name == "Piazza del Duomo 1" && second.category != "")
-    assert(holds(second.detail, "20122"))
+    expect(second.name == "Piazza del Duomo 1" && second.category != "", "second.name == 'Piazza del Duomo 1' && second.category != ''")
+    expect(holds(second.detail, "20122"), "holds(second.detail, '20122')")
 }
 
 test "/maps/reverse" {
     const found = parseReverse(addressAnswer(), 45.07, 7.68)
-    assert(found.name == "Via Roma 12")
-    assert(found.detail == "Centro, Torino, Italia")
-    assert(found.osmType == "W" && found.osmId == 123)
+    expect(found.name == "Via Roma 12", "found.name == 'Via Roma 12'")
+    expect(found.detail == "Centro, Torino, Italia", "found.detail == 'Centro, Torino, Italia'")
+    expect(found.osmType == "W" && found.osmId == 123, "found.osmType == 'W' && found.osmId == 123")
 }
 
 test "/maps/route" {
-    const found = parseRoute(routeAnswer()) else { panic("the route is not read") }
-    assert(found.points.Len() == 6 && col.RealAt(found.points, 0) == 45.46 && col.RealAt(found.points, 1) == 9.19)
-    assert(found.steps.Len() == 4)
-    assert(holds(col.At(found.steps, 0).text, "Via Torino"))
-    assert(holds(col.At(found.steps, 1).text, "Corso Magenta"))
-    assert(col.At(found.steps, 2).icon == "maps-roundabout-symbolic")
-    assert(found.south == 45.46 && found.north == 45.465)
+    const found = parseRoute(routeAnswer()) else { fail("the route is not read") }
+    expect(found.points.Len() == 6 && col.RealAt(found.points, 0) == 45.46 && col.RealAt(found.points, 1) == 9.19, "found.points.Len() == 6 && col.RealAt(found.points, 0) == 45.46 && col.RealAt(found.points, 1) == 9.19")
+    expect(found.steps.Len() == 4, "found.steps.Len() == 4")
+    expect(holds(col.At(found.steps, 0).text, "Via Torino"), "holds(col.At(found.steps, 0).text, 'Via Torino')")
+    expect(holds(col.At(found.steps, 1).text, "Corso Magenta"), "holds(col.At(found.steps, 1).text, 'Corso Magenta')")
+    expect(col.At(found.steps, 2).icon == "maps-roundabout-symbolic", "col.At(found.steps, 2).icon == 'maps-roundabout-symbolic'")
+    expect(found.south == 45.46 && found.north == 45.465, "found.south == 45.46 && found.north == 45.465")
 }
 
 test "/maps/favorites" {
@@ -80,18 +82,18 @@ test "/maps/favorites" {
     const home = newPlace("Home", "Via X", 1.5, 2.5)
     kept.toggle(home)
     var again = openFavorites(path)
-    assert(again.places.Len() == 1 && again.has(home))
-    assert(col.At(again.places, 0).name == "Home")
+    expect(again.places.Len() == 1 && again.has(home), "again.places.Len() == 1 && again.has(home)")
+    expect(col.At(again.places, 0).name == "Home", "col.At(again.places, 0).name == 'Home'")
     again.toggle(home)
-    assert(!openFavorites(path).has(home))
-    fs.RemoveFile(path) else { panic("the file is still there") }
+    expect(!openFavorites(path).has(home), "!openFavorites(path).has(home)")
+    fs.RemoveFile(path) else { fail("the file is still there") }
 }
 
 test "/maps/address" {
     const spot = readGeoAddress("geo:45.46,9.19;u=35?q=Duomo+di+Milano(Duomo)")
-    assert(spot.query == "Duomo di Milano")
-    const at = spot.spot else { panic("no point") }
-    assert(at.latitude == 45.46 && at.longitude == 9.19)
+    expect(spot.query == "Duomo di Milano", "spot.query == 'Duomo di Milano'")
+    const at = spot.spot else { fail("no point") }
+    expect(at.latitude == 45.46 && at.longitude == 9.19, "at.latitude == 45.46 && at.longitude == 9.19")
     const words = readGeoAddress("geo:0,0?q=farmacia%20centrale")
-    assert(words.spot.IsNone() && words.query == "farmacia centrale")
+    expect(words.spot.IsNone() && words.query == "farmacia centrale", "words.spot.IsNone() && words.query == 'farmacia centrale'")
 }

@@ -200,7 +200,7 @@ fn parseReverse(source String, latitude f64, longitude f64) place {
     const kind = json.TakeText(&root, "category", "")
     made.category = categoryLabel(kind, json.TakeText(&root, "type", ""))
     const element = json.TakeText(&root, "osm_type", "")
-    if element != "" { made.osmType = texts.Upper(texts.Slice(element, 0, 1)) }
+    if element != "" { made.osmType = gio.Utf8Strup(texts.Slice(element, 0, 1)) }
     made.osmId = json.TakeInt(&root, "osm_id", 0)
     made
 }
