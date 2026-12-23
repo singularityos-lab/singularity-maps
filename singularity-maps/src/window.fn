@@ -1425,10 +1425,10 @@ fn readGeoAddress(address String) geoAddress {
     var query = ""
     const asked = texts.Cut(rest, "?q=")
     if asked.Found {
-        query = texts.Cut(unescaped(asked.After), "&").Before
+        query = text.Copy(texts.Cut(unescaped(asked.After), "&").Before)
         rest = text.Copy(asked.Before)
     }
-    rest = texts.Cut(rest, ";").Before
+    rest = text.Copy(texts.Cut(rest, ";").Before)
     const read = parseCoordinates(rest)
     var spot Option<point> = .None
     match read {

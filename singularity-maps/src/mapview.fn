@@ -189,16 +189,20 @@ fn fetchTile(key String) void {
     const wanted = text.Copy(key)
     discard sinty.RunWithResult<storedTile>(fn() storedTile capture($path) { readStoredTile(path) },
         fn(stored storedTile) void capture($wanted) {
-            const shown = match stored.data {
-                Some(found): showTile(wanted, found)
-                None: false
-            }
+            const shown = showStored(wanted, stored.data)
             if shown && stored.age < 604800 {
                 tileDone(wanted)
                 return
             }
             downloadTile(wanted)
         })
+}
+
+fn showStored(key String, data Option<own bytes.Bytes>) bool {
+    match data {
+        Some(found): showTile(key, found)
+        None: false
+    }
 }
 
 fn showTile(key String, data bytes.Bytes) bool {
@@ -213,7 +217,7 @@ fn belongsToSource(key String) bool { text.StartsWith(key, currentSourceId() + "
 
 fn downloadTile(key String) void {
     const parts = texts.Split(key, 47)
-    var url = tileSourceNamed(parts.At(0)).url
+    var url = text.Copy(tileSourceNamed(parts.At(0)).url)
     url = texts.Replace(url, "{z}", parts.At(1))
     url = texts.Replace(url, "{x}", parts.At(2))
     url = texts.Replace(url, "{y}", parts.At(3))
@@ -354,10 +358,10 @@ fn mapPin() Option<place> { chart.With(fn(held mapState) Option<place> { firstOf
 
 fn setMapPin(where Option<place>) void {
     const kept = copyPlace(where)
-    chart.Edit(fn(&held mapState) void capture($kept) {
+    chart.Edit(fn(&held mapState) void capture(kept) {
         held.pin.Clear()
-        match kept {
-            Some(found): held.pin.Push(found.Clone())
+        match copyPlace(kept) {
+            Some(found): held.pin.Push($found)
             None: {}
         }
     })

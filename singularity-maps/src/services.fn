@@ -6,6 +6,7 @@ import sinty.collections as col
 import sinty.i18n as i18n
 import sinty.json as json
 import sinty.system as system
+import sinty.values
 import sit
 import sit.gio as gio
 import std.fs
@@ -338,11 +339,11 @@ fn copyReals(source col.Vec<f64>) col.Vec<f64> {
     copied
 }
 
-fn realsVariant(values col.Vec<f64>) sinty.Variant {
+fn realsVariant(numbers col.Vec<f64>) sinty.Variant {
     var list = sinty.NewVariantBuilder("ad")
     var index = 0
-    while index < values.Len() {
-        list.Add(sinty.VariantDouble(col.RealAt(values, index)))
+    while index < numbers.Len() {
+        list.Add(sinty.VariantDouble(col.RealAt(numbers, index)))
         index += 1
     }
     list.End()
@@ -549,7 +550,7 @@ struct favorites {
     fn toggle(&self, where place) void {
         const at = self.indexOf(where.key())
         if at >= 0 {
-            discard self.places.Remove(at)
+            discard self.places.RemoveAt(at)
         } else {
             self.places.Push(where.Clone())
         }
@@ -655,7 +656,10 @@ fn locatorClient(id String) String {
 }
 
 fn finishLocation(id String, $result Result<location, String>) void {
-    const finished = locator.Edit(fn(&held locatorTable) Option<locating> capture(id) { held.asked.Remove(id) }) else { return }
+    const finished = locator.Edit(fn(&held locatorTable) Option<locating> capture(id) { held.asked.Remove(id) }) else {
+        discard result
+        return
+    }
     var ending = finished
     if ending.deadline != 0 { discard sit.RemoveSource(ending.deadline) }
     if ending.subscription != 0 { ending.bus.Unsubscribe(ending.subscription) }

@@ -380,7 +380,7 @@ fn answerRoute(wanted wishes, $done fn($Result<String, intentProblem>) void) voi
                 done(.Err($problem))
                 return
             }
-            planRoute(from, to, mode, steps, $done)
+            planRoute(from, to, mode, steps, fn($outcome Result<String, intentProblem>) void capture($done) { done($outcome) })
         })
     })
 }

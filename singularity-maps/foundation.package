@@ -18,3 +18,4 @@ dependency texts ^0.1.15 registry foundation
 dependency sinty.system 0.1.15 path ../../libsinty-own/repo/system
 dependency sinty.services 0.1.23 path ../../libsinty-own/repo/services
 dependency sinty.numeric 0.1.4 path ../../libsinty-own/repo/numeric
+dependency sinty.values 0.1.0 path ../../libsinty-own/repo/values

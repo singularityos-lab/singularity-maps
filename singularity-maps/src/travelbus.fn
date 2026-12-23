@@ -48,7 +48,7 @@ fn answerTravel(call sinty.Invocation, destination String, mode String) void {
     const wanted = text.Copy(destination)
     const travelled = travelModeNamed(mode)
     measureTravel(wanted, travelled, fn($result Result<sinty.Variant, String>) void capture($reply) {
-        reply($result)
+        reply(result)
         mapsHost().Release()
     })
 }
