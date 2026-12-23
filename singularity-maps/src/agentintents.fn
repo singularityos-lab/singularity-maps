@@ -1,0 +1,571 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+/// Why an intent cannot be answered.
+struct intentProblem {
+    kind sinty.IntentFailure
+    message String
+}
+
+fn invalid(message String) intentProblem { intentProblem { kind = .InvalidArgument message = text.Copy(message) } }
+
+fn notFound(message String) intentProblem { intentProblem { kind = .NotFound message = text.Copy(message) } }
+
+fn failed(message String) intentProblem { intentProblem { kind = .Failed message = text.Copy(message) } }
+
+/// The arguments of an intent, read once.
+struct wishes implements col.Cloner<wishes> {
+    words col.Map<String>
+    amounts col.Vec<amount>
+    add bool
+
+    fn Clone(self) wishes {
+        var words = col.NewMap<String>()
+        self.words.Each(fn(key String, value String) void capture(&words) { words.Set(key, text.Copy(value)) })
+        wishes { words = words amounts = col.CloneVec(self.amounts) add = self.add }
+    }
+
+    fn word(self, key String) String {
+        var found = ""
+        discard self.words.Visit(key, fn(value String) void capture(&found) { found = text.Copy(value) })
+        found
+    }
+
+    fn has(self, key String) bool { self.amount(key).IsSome() }
+
+    fn amount(self, key String) Option<f64> {
+        var found Option<f64> = .None
+        self.amounts.Each(fn(index i32, entry amount) void capture(key, &found) {
+            discard index
+            if text.Equal(entry.name, key) { found = .Some(entry.value) }
+        })
+        found
+    }
+
+    fn amountOr(self, key String, fallback f64) f64 {
+        const found = self.amount(key) else { return fallback }
+        found
+    }
+
+    fn hasSpot(self, prefix String) bool { self.has(prefix + "lat") && self.has(prefix + "lon") }
+
+    /// Reads a point and refuses one outside the world.
+    fn spot(self, prefix String) Result<point, intentProblem> {
+        const latitude = self.amountOr(prefix + "lat", 0.0)
+        const longitude = self.amountOr(prefix + "lon", 0.0)
+        if !(latitude >= -90.0 && latitude <= 90.0) return .Err(invalid(prefix + "lat must be between -90 and 90"))
+        if !(longitude >= -180.0 && longitude <= 180.0) return .Err(invalid(prefix + "lon must be between -180 and 180"))
+        .Ok(point { latitude = latitude longitude = longitude })
+    }
+}
+
+struct amount implements col.Cloner<amount> {
+    name String
+    value f64
+
+    fn Clone(self) amount { amount { name = text.Copy(self.name) value = self.value } }
+}
+
+fn readWishes(call sinty.AgentCall) wishes {
+    var arguments = sinty.AgentArguments(call)
+    var read = wishes { words = col.NewMap<String>() amounts = col.NewVec<amount>() add = json.TakeBool(&arguments, "add", true) }
+    for key in ["query", "place", "from", "to", "mode", "layer"] {
+        read.words.Set(key, texts.Trim(json.TakeText(&arguments, key, "")))
+    }
+    for key in ["lat", "lon", "near_lat", "near_lon", "from_lat", "from_lon", "to_lat", "to_lon", "zoom", "limit", "steps"] {
+        const value = arguments.Take(key) else { continue }
+        read.amounts.Push(amount { name = text.Copy(key) value = json.DoubleOf(value) })
+    }
+    read
+}
+
+fn sixDigits(value f64) String { reals.Fixed(value, 6) }
+
+fn putText(&out json.Writer, name String, value String) void {
+    out.SetMemberName(name)
+    out.AddStringValue(value)
+}
+
+fn putReal(&out json.Writer, name String, value f64) void {
+    out.SetMemberName(name)
+    out.AddDoubleValue(value)
+}
+
+fn writePlace(&out json.Writer, where place, from Option<point>) void {
+    out.BeginObject()
+    putText(&out, "name", where.name)
+    if where.detail != "" { putText(&out, "address", where.detail) }
+    if where.category != "" { putText(&out, "kind", where.category) }
+    putReal(&out, "lat", where.latitude)
+    putReal(&out, "lon", where.longitude)
+    match from {
+        Some(start): putText(&out, "distance", formatDistance(groundDistance(start.latitude, start.longitude, where.latitude, where.longitude)))
+        None: {}
+    }
+    out.EndObject()
+}
+
+fn putPlace(&out json.Writer, name String, where place) void {
+    out.SetMemberName(name)
+    writePlace(&out, where, .None)
+}
+
+/// Gives the place an intent names, by coordinates or by words.
+fn resolvePlace(wanted wishes, prefix String, key String, $done fn($Result<place, intentProblem>) void) void {
+    discard mainWindow()
+    if wanted.hasSpot(prefix) {
+        const at = wanted.spot(prefix) else problem {
+            done(.Err($problem))
+            return
+        }
+        placeAt(at.latitude, at.longitude, 18, fn($result Result<place, String>) void capture($done, at) {
+            const found = result else {
+                done(.Ok(newPlace(formatCoordinates(at.latitude, at.longitude), "", at.latitude, at.longitude)))
+                return
+            }
+            var named = found
+            named.latitude = at.latitude
+            named.longitude = at.longitude
+            done(.Ok($named))
+        })
+        return
+    }
+    const query = wanted.word(key)
+    if query == "" {
+        done(.Err(invalid("give " + key + " or " + prefix + "lat and " + prefix + "lon")))
+        return
+    }
+    const middle = mapCenter()
+    const asked = text.Copy(query)
+    searchPlaces(query, middle.latitude, middle.longitude, fn($result Result<col.Vec<place>, String>) void capture($done, $asked) {
+        const found = result else problem {
+            done(.Err(failed(problem)))
+            return
+        }
+        if found.Len() == 0 {
+            done(.Err(notFound(asked + " was not found on the map")))
+            return
+        }
+        done(.Ok(col.At(found, 0)))
+    })
+}
+
+/// Waits until something holds, looking again after a pause a number of times.
+fn waitUntil(pause u32, tries i32, $ready fn() bool, $done fn() void) void {
+    if tries <= 0 || ready() {
+        done()
+        return
+    }
+    var left = tries
+    discard sit.AddTimeout(sit.PriorityDefault(), pause, fn() bool capture(var left, $ready, $done) {
+        left -= 1
+        if left > 0 && !ready() return true
+        done()
+        false
+    })
+}
+
+/// Waits until the map stands still.
+fn settleMap($done fn() void) void { waitUntil(50, 40, fn() bool { !mapFlying() }, $done) }
+
+fn readMode(word String) Result<travelMode, intentProblem> {
+    if word == "" || word == "car" return .Ok(.Car)
+    if word == "bike" return .Ok(.Bike)
+    if word == "foot" || word == "walk" return .Ok(.Foot)
+    .Err(invalid("mode is car, bike or foot"))
+}
+
+fn moveBack(middle point, zoom f64) String {
+    "maps_move with lat " + sixDigits(middle.latitude) + ", lon " + sixDigits(middle.longitude) + ", zoom " + number(whole(reals.Rounded(zoom)))
+}
+
+/// Tells what the window shows, with how to undo the last change when there is one.
+fn viewReport(undo String) String {
+    discard mainWindow()
+    const middle = mapCenter()
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    putReal(&out, "center_lat", middle.latitude)
+    putReal(&out, "center_lon", middle.longitude)
+    putReal(&out, "zoom", reals.Rounded(mapZoom() * 10.0) / 10.0)
+    putText(&out, "layer", currentSourceId())
+    match mapPin() {
+        Some(found): putPlace(&out, "shown_place", found)
+        None: {}
+    }
+    writeTrip(&out)
+    if undo != "" { putText(&out, "undo", undo) }
+    out.EndObject()
+    out.Text()
+}
+
+fn writeTrip(&out json.Writer) void {
+    if mapPath().Len() == 0 return
+    const found = shownRoute() else { return }
+    const from = tripOrigin() else { return }
+    const to = tripDestination() else { return }
+    out.SetMemberName("route")
+    out.BeginObject()
+    putText(&out, "from", from.name)
+    putText(&out, "to", to.name)
+    putText(&out, "mode", tripMode().id())
+    putText(&out, "time", formatDuration(found.duration))
+    putText(&out, "distance", formatDistance(found.distance))
+    out.EndObject()
+}
+
+/// Runs the work of an intent and answers when it ends; the application stays open until then.
+fn dispatch(call sinty.AgentCall, $work fn(wishes, $fn($Result<String, intentProblem>) void) void) void {
+    mapsHost().Hold()
+    const kept = sinty.KeepAgentCall(call)
+    work(readWishes(call), fn($result Result<String, intentProblem>) void capture($kept) {
+        match result {
+            Ok(found): sinty.ReplyIntent(kept, found)
+            Err(problem): sinty.FailIntent(kept, problem.kind, problem.message)
+        }
+        mapsHost().Release()
+    })
+}
+
+fn searchReport(found col.Vec<place>, near point, limit i32) String {
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    out.SetMemberName("places")
+    out.BeginArray()
+    found.Each(fn(index i32, where place) void capture(&out, near, limit) { if index < limit { writePlace(&out, where, .Some(near)) } })
+    out.EndArray()
+    if found.Len() == 0 { putText(&out, "note", "nothing was found; try other words or a wider area") }
+    out.EndObject()
+    out.Text()
+}
+
+fn answerFind(wanted wishes, $done fn($Result<String, intentProblem>) void) void {
+    const query = wanted.word("query")
+    if query == "" {
+        done(.Err(invalid("give what to search for")))
+        return
+    }
+    var near = point { latitude = 0.0 longitude = 0.0 }
+    if wanted.hasSpot("near_") {
+        const given = wanted.spot("near_") else problem {
+            done(.Err($problem))
+            return
+        }
+        near = given
+    } else {
+        discard mainWindow()
+        near = mapCenter()
+    }
+    const middle = near
+    const limit = whole(reals.Clamped(wanted.amountOr("limit", 8.0), 1.0, 12.0))
+    searchPlaces(query, middle.latitude, middle.longitude, fn($result Result<col.Vec<place>, String>) void capture($done, middle, limit) {
+        match result {
+            Ok(found): done(.Ok(searchReport(found, middle, limit)))
+            Err(problem): done(.Err(failed(problem)))
+        }
+    })
+}
+
+fn answerHere(wanted wishes, $done fn($Result<String, intentProblem>) void) void {
+    if !wanted.hasSpot("") {
+        done(.Err(invalid("give lat and lon")))
+        return
+    }
+    const at = wanted.spot("") else problem {
+        done(.Err($problem))
+        return
+    }
+    placeAt(at.latitude, at.longitude, whole(wanted.amountOr("zoom", 18.0)), fn($result Result<place, String>) void capture($done, at) {
+        const found = result else problem {
+            done(.Err(failed(problem)))
+            return
+        }
+        var named = found
+        named.latitude = at.latitude
+        named.longitude = at.longitude
+        var out = json.NewWriter(false)
+        writePlace(&out, named, .None)
+        done(.Ok(out.Text()))
+    })
+}
+
+fn answerShow(wanted wishes, $done fn($Result<String, intentProblem>) void) void {
+    discard mainWindow()
+    const before = mapCenter()
+    const zoom = mapZoom()
+    resolvePlace(wanted, "", "place", fn($result Result<place, intentProblem>) void capture($done, before, zoom) {
+        const where = result else problem {
+            done(.Err($problem))
+            return
+        }
+        showPlace(where, true)
+        settleMap(fn() void capture($done, $where, before, zoom) {
+            if serialOf(mapPin()) != where.serial {
+                done(.Err(failed(where.name + " is not shown on the map")))
+                return
+            }
+            var out = json.NewWriter(false)
+            out.BeginObject()
+            putPlace(&out, "shown", where)
+            putText(&out, "undo", moveBack(before, zoom))
+            out.EndObject()
+            done(.Ok(out.Text()))
+        })
+    })
+}
+
+fn answerMove(wanted wishes, $done fn($Result<String, intentProblem>) void) void {
+    if !wanted.hasSpot("") {
+        done(.Err(invalid("give lat and lon")))
+        return
+    }
+    const at = wanted.spot("") else problem {
+        done(.Err($problem))
+        return
+    }
+    discard mainWindow()
+    const before = mapCenter()
+    const oldZoom = mapZoom()
+    const zoom = if wanted.has("zoom") { reals.Clamped(wanted.amountOr("zoom", oldZoom), 1.0, maximumZoom()) } else { oldZoom }
+    flyTo(at.latitude, at.longitude, zoom)
+    settleMap(fn() void capture($done, at, before, oldZoom, zoom) {
+        if mapFlying() { setMapCenter(at.latitude, at.longitude, zoom) }
+        const now = mapCenter()
+        if groundDistance(now.latitude, now.longitude, at.latitude, at.longitude) > 50.0 || reals.Abs(mapZoom() - zoom) > 0.05 {
+            done(.Err(failed("the map did not move there")))
+            return
+        }
+        done(.Ok(viewReport(moveBack(before, oldZoom))))
+    })
+}
+
+/// Gives the start of a trip: the place named, or where the device is.
+fn resolveStart(wanted wishes, $done fn($Result<place, intentProblem>) void) void {
+    if wanted.hasSpot("from_") || wanted.word("from") != "" {
+        resolvePlace(wanted, "from_", "from", $done)
+        return
+    }
+    locateDevice(fn($result Result<location, String>) void capture($done) {
+        match result {
+            Ok(here): done(.Ok(newPlace(tr("My Location"), "", here.latitude, here.longitude)))
+            Err(problem): done(.Err(notFound("the current location is not available (" + problem + "); give from")))
+        }
+    })
+}
+
+fn answerRoute(wanted wishes, $done fn($Result<String, intentProblem>) void) void {
+    discard mainWindow()
+    const kept = wanted.Clone()
+    resolveStart(wanted, fn($result Result<place, intentProblem>) void capture($done, $kept) {
+        const from = result else problem {
+            done(.Err($problem))
+            return
+        }
+        const steps = whole(reals.Clamped(kept.amountOr("steps", 20.0), 0.0, 200.0))
+        const word = kept.word("mode")
+        resolvePlace(kept, "to_", "to", fn($result Result<place, intentProblem>) void capture($done, $from, $word, steps) {
+            const to = result else problem {
+                done(.Err($problem))
+                return
+            }
+            const mode = readMode(word) else problem {
+                done(.Err($problem))
+                return
+            }
+            planRoute(from, to, mode, steps, $done)
+        })
+    })
+}
+
+fn planRoute(from place, to place, mode travelMode, steps i32, $done fn($Result<String, intentProblem>) void) void {
+    const start = from.Clone()
+    const goal = to.Clone()
+    findRoute(from, to, mode, fn($result Result<route, String>) void capture($done, $start, $goal, mode, steps) {
+        const way = result else problem {
+            done(.Err(failed(problem)))
+            return
+        }
+        showDirections(start, goal, mode)
+        const target = goal.serial
+        waitUntil(100, 100, fn() bool capture(target) {
+            shownRoute().IsSome() && mapPath().Len() > 0 && serialOf(mapPin()) == target
+        }, fn() void capture($done, $way, $start, $goal, mode, steps) {
+            if mapPath().Len() == 0 {
+                done(.Err(failed("the route is not drawn on the map")))
+                return
+            }
+            if serialOf(tripOrigin()) != start.serial || serialOf(tripDestination()) != goal.serial {
+                done(.Err(failed("the route is not shown in Maps")))
+                return
+            }
+            done(.Ok(routeReport(way, start, goal, mode, steps)))
+        })
+    })
+}
+
+fn routeReport(way route, from place, to place, mode travelMode, steps i32) String {
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    putPlace(&out, "from", from)
+    putPlace(&out, "to", to)
+    putText(&out, "mode", mode.id())
+    putText(&out, "time", formatDuration(way.duration))
+    putReal(&out, "seconds", reals.Rounded(way.duration))
+    putText(&out, "distance", formatDistance(way.distance))
+    putReal(&out, "meters", reals.Rounded(way.distance))
+    out.SetMemberName("directions")
+    out.BeginArray()
+    way.steps.Each(fn(index i32, step routeStep) void capture(&out, steps) {
+        if index >= steps return
+        out.AddStringValue(if step.distance > 0.0 { step.text + " (" + formatDistance(step.distance) + ")" } else { text.Copy(step.text) })
+    })
+    out.EndArray()
+    if way.steps.Len() > steps {
+        out.SetMemberName("more_directions")
+        out.AddIntValue(i64.From(way.steps.Len() - steps))
+    }
+    out.EndObject()
+    out.Text()
+}
+
+fn answerLocate(wanted wishes, $done fn($Result<String, intentProblem>) void) void {
+    discard wanted
+    locateDevice(fn($result Result<location, String>) void capture($done) {
+        const here = result else problem {
+            done(.Err(notFound("the location is not available; Location Services may be off (" + problem + ")")))
+            return
+        }
+        var out = json.NewWriter(false)
+        out.BeginObject()
+        putReal(&out, "lat", here.latitude)
+        putReal(&out, "lon", here.longitude)
+        putReal(&out, "accuracy_meters", reals.Rounded(here.accuracy))
+        out.EndObject()
+        done(.Ok(out.Text()))
+    })
+}
+
+fn favoriteNamed(name String) Option<place> {
+    const wanted = gio.Utf8Casefold(name)
+    const list = favoritePlaces()
+    var index = list.Len()
+    while index > 0 {
+        index -= 1
+        const kept = col.At(list, index)
+        if text.Equal(gio.Utf8Casefold(kept.name), wanted) return .Some(kept)
+    }
+    .None
+}
+
+fn answerFavorite(wanted wishes, $done fn($Result<String, intentProblem>) void) void {
+    const add = wanted.add
+    const name = wanted.word("place")
+    if !add && name != "" && !wanted.hasSpot("") {
+        match favoriteNamed(name) {
+            Some(found): done(changeFavorite(found, false))
+            None: done(.Err(notFound(name + " is not a favorite place; see maps_favorites")))
+        }
+        return
+    }
+    resolvePlace(wanted, "", "place", fn($result Result<place, intentProblem>) void capture($done, add) {
+        match result {
+            Ok(found): done(changeFavorite(found, add))
+            Err(problem): done(.Err($problem))
+        }
+    })
+}
+
+fn changeFavorite(where place, add bool) Result<String, intentProblem> {
+    const was = isFavorite(where)
+    if was != add { toggleFavorite(where) }
+    if isFavorite(where) != add return .Err(failed("the favorites did not change"))
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    putPlace(&out, if add { "added" } else { "removed" }, where)
+    if was == add {
+        out.SetMemberName("already")
+        out.AddBooleanValue(true)
+    } else {
+        putText(&out, "undo", "maps_favorite with lat " + sixDigits(where.latitude) + ", lon " + sixDigits(where.longitude) +
+            ", add " + (if add { "false" } else { "true" }))
+    }
+    out.EndObject()
+    .Ok(out.Text())
+}
+
+fn favoritesReport() String {
+    var out = json.NewWriter(false)
+    out.BeginObject()
+    out.SetMemberName("places")
+    out.BeginArray()
+    favoritePlaces().Each(fn(index i32, where place) void capture(&out) {
+        discard index
+        writePlace(&out, where, .None)
+    })
+    out.EndArray()
+    out.EndObject()
+    out.Text()
+}
+
+fn answerLayer(call sinty.AgentCall) void {
+    const wanted = readWishes(call).word("layer")
+    discard mainWindow()
+    const before = currentSourceId()
+    const plain = gio.Utf8Casefold(wanted)
+    var ids = texts.NewList()
+    var chosen = ""
+    tileSources().Each(fn(index i32, source tileSource) void capture(wanted, plain, &ids, &chosen) {
+        discard index
+        ids.Append(text.Copy(source.id))
+        if text.Equal(source.id, wanted) || text.Equal(gio.Utf8Casefold(source.name), plain) { chosen = text.Copy(source.id) }
+    })
+    if chosen == "" {
+        sinty.FailIntent(call, .InvalidArgument, "the layers are " + texts.Join(ids, ", "))
+        return
+    }
+    setLayer(chosen)
+    if !text.Equal(currentSourceId(), chosen) {
+        sinty.FailIntent(call, .Failed, "the layer did not change")
+        return
+    }
+    sinty.ReplyIntent(call, viewReport("maps_layer with layer " + before))
+}
+
+/// Offers what Maps can do to the assistants of the desktop.
+fn installIntents(host sinty.AppHost) void {
+    host.AddIntent("maps_view", "What the Maps window shows now: the center, the zoom, the map layer, the place shown and the route, if any.",
+        "{\"type\":\"object\",\"properties\":{}}", .Read, fn(call sinty.AgentCall) void { sinty.ReplyIntent(call, viewReport("")) })
+    host.AddIntent("maps_search", "Search places by name, address or kind (for example pharmacy), near the map center or near given coordinates. Results come from OpenStreetMap.",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"near_lat\":{\"type\":\"number\"},\"near_lon\":{\"type\":\"number\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"query\"]}",
+        .Read, fn(call sinty.AgentCall) void { dispatch(call, answerFind) })
+    host.AddIntent("maps_here", "Tell what is at some coordinates: the address or the name of the place.",
+        "{\"type\":\"object\",\"properties\":{\"lat\":{\"type\":\"number\"},\"lon\":{\"type\":\"number\"}},\"required\":[\"lat\",\"lon\"]}",
+        .Read, fn(call sinty.AgentCall) void { dispatch(call, answerHere) })
+    host.AddIntent("maps_show", "Show a place in Maps with a pin and its details, found by name or given as coordinates.",
+        "{\"type\":\"object\",\"properties\":{\"place\":{\"type\":\"string\"},\"lat\":{\"type\":\"number\"},\"lon\":{\"type\":\"number\"}}}",
+        .Undoable, fn(call sinty.AgentCall) void { dispatch(call, answerShow) })
+    host.AddIntent("maps_move", "Move the map to some coordinates and zoom (1 is the whole world, 18 is a street).",
+        "{\"type\":\"object\",\"properties\":{\"lat\":{\"type\":\"number\"},\"lon\":{\"type\":\"number\"},\"zoom\":{\"type\":\"number\"}},\"required\":[\"lat\",\"lon\"]}",
+        .Undoable, fn(call sinty.AgentCall) void { dispatch(call, answerMove) })
+    host.AddIntent("maps_route", "Plan a route by car, bike or on foot and show it in Maps. Gives the travel time, the distance and the turn by turn directions. Without from it starts at the current location.",
+        "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\"},\"to_lat\":{\"type\":\"number\"},\"to_lon\":{\"type\":\"number\"},\"from\":{\"type\":\"string\"},\"from_lat\":{\"type\":\"number\"},\"from_lon\":{\"type\":\"number\"},\"mode\":{\"type\":\"string\",\"enum\":[\"car\",\"bike\",\"foot\"]},\"steps\":{\"type\":\"integer\"}}}",
+        .Undoable, fn(call sinty.AgentCall) void { dispatch(call, answerRoute) })
+    host.AddIntent("maps_locate", "The current location of this computer, when Location Services are on.",
+        "{\"type\":\"object\",\"properties\":{}}", .Read, fn(call sinty.AgentCall) void { dispatch(call, answerLocate) })
+    host.AddIntent("maps_favorites", "The favorite places saved in Maps.",
+        "{\"type\":\"object\",\"properties\":{}}", .Read, fn(call sinty.AgentCall) void { sinty.ReplyIntent(call, favoritesReport()) })
+    host.AddIntent("maps_favorite", "Add a place to the favorites, or remove it with add false. The place is found by name or given as coordinates.",
+        "{\"type\":\"object\",\"properties\":{\"place\":{\"type\":\"string\"},\"lat\":{\"type\":\"number\"},\"lon\":{\"type\":\"number\"},\"add\":{\"type\":\"boolean\"}}}",
+        .Undoable, fn(call sinty.AgentCall) void { dispatch(call, answerFavorite) })
+    host.AddIntent("maps_layer", "Change the map layer. See maps_view for the current one.",
+        "{\"type\":\"object\",\"properties\":{\"layer\":{\"type\":\"string\"}},\"required\":[\"layer\"]}",
+        .Undoable, fn(call sinty.AgentCall) void { answerLayer(call) })
+}

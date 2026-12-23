@@ -1,0 +1,272 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.numeric as num
+import sit.gio as gio
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+fn tr(message String) String { i18n.TrIn("singularity-maps", message) }
+
+fn number(value i32) String { format.I64(i64.From(value)) }
+
+/// The side of a map tile in pixels.
+fn tileSide() f64 { 256.0 }
+
+fn maximumZoom() f64 { 19.0 }
+
+fn worldSide(zoom f64) f64 { tileSide() * num.Pow(2.0, zoom) }
+
+fn longitudeToX(longitude f64, zoom f64) f64 { (longitude + 180.0) / 360.0 * worldSide(zoom) }
+
+fn latitudeToY(latitude f64, zoom f64) f64 {
+    const angle = reals.Clamped(latitude, -85.05112878, 85.05112878) * num.Pi() / 180.0
+    (1.0 - num.Log(num.Tan(angle) + 1.0 / num.Cos(angle)) / num.Pi()) / 2.0 * worldSide(zoom)
+}
+
+fn xToLongitude(x f64, zoom f64) f64 { x / worldSide(zoom) * 360.0 - 180.0 }
+
+fn yToLatitude(y f64, zoom f64) f64 {
+    const angle = num.Pi() - 2.0 * num.Pi() * y / worldSide(zoom)
+    180.0 / num.Pi() * num.Atan(0.5 * (num.Exp(angle) - num.Exp(0.0 - angle)))
+}
+
+/// The length in meters of the shortest way over the ground between two points.
+fn groundDistance(firstLatitude f64, firstLongitude f64, secondLatitude f64, secondLongitude f64) f64 {
+    const radians = num.Pi() / 180.0
+    const across = num.Sin((secondLatitude - firstLatitude) * radians / 2.0)
+    const along = num.Sin((secondLongitude - firstLongitude) * radians / 2.0)
+    const share = across * across + num.Cos(firstLatitude * radians) * num.Cos(secondLatitude * radians) * along * along
+    2.0 * 6371008.8 * num.Atan2(num.Sqrt(share), num.Sqrt(1.0 - share))
+}
+
+fn metersPerPixel(latitude f64, zoom f64) f64 {
+    156543.03392 * num.Cos(latitude * num.Pi() / 180.0) / num.Pow(2.0, zoom)
+}
+
+/// Tells whether the region of the user measures in meters.
+fn usesMeters() bool {
+    for name in ["LC_ALL", "LC_MEASUREMENT", "LANG"] {
+        const found = gio.Getenv(name)
+        if found == "" continue
+        const locale = texts.Lower(found)
+        return !(text.StartsWith(locale, "en_us") || text.StartsWith(locale, "en_lr") || text.StartsWith(locale, "my_mm"))
+    }
+    true
+}
+
+fn whole(value f64) i32 {
+    const limited = reals.Clamped(value, -2000000000.0, 2000000000.0)
+    const small = i32.From(reals.Whole(limited)) else { 0 }
+    small
+}
+
+fn formatDistance(meters f64) String {
+    if usesMeters() {
+        if meters < 1000.0 return i18n.Fill1(tr("%d m"), number(whole(reals.Rounded(meters / 10.0) * 10.0)))
+        if meters < 10000.0 return i18n.Fill1(tr("%s km"), i18n.FormatFixed(meters / 1000.0, 1))
+        return i18n.Fill1(tr("%d km"), number(whole(reals.Rounded(meters / 1000.0))))
+    }
+    const feet = meters * 3.28084
+    if feet < 1000.0 return i18n.Fill1(tr("%d ft"), number(whole(reals.Rounded(feet / 10.0) * 10.0)))
+    const miles = meters / 1609.344
+    if miles < 10.0 return i18n.Fill1(tr("%s mi"), i18n.FormatFixed(miles, 1))
+    i18n.Fill1(tr("%d mi"), number(whole(reals.Rounded(miles))))
+}
+
+fn formatDuration(seconds f64) String {
+    const minutes = whole(reals.Rounded(seconds / 60.0))
+    if minutes < 1 return tr("less than a minute")
+    if minutes < 60 return i18n.Fill1(i18n.TrNIn("singularity-maps", "%d minute", "%d minutes", minutes), number(minutes))
+    const hours = minutes / 60
+    const rest = minutes % 60
+    if rest == 0 return i18n.Fill1(i18n.TrNIn("singularity-maps", "%d hour", "%d hours", hours), number(hours))
+    i18n.Fill2(tr("%d h %d min"), number(hours), number(rest))
+}
+
+fn formatCoordinates(latitude f64, longitude f64) String { reals.Fixed(latitude, 5) + ", " + reals.Fixed(longitude, 5) }
+
+struct point {
+    latitude f64
+    longitude f64
+}
+
+fn readReal(value String) Option<f64> {
+    const trimmed = texts.Trim(value)
+    if trimmed == "" return .None
+    const scanned = reals.Scan(trimmed)
+    if scanned.Used != text.ByteLen(trimmed) return .None
+    .Some(scanned.Value)
+}
+
+/// Reads typed coordinates, such as "45.46, 9.19" or "-33.86 151.21".
+fn parseCoordinates(value String) Option<point> {
+    const plain = texts.Replace(texts.Trim(value), ";", ",")
+    var parts = texts.Split(plain, 44)
+    if parts.Len() != 2 {
+        parts = texts.Fields(plain)
+        if parts.Len() != 2 return .None
+    }
+    const latitude = readReal(parts.At(0)) else { return .None }
+    const longitude = readReal(parts.At(1)) else { return .None }
+    if latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0 return .None
+    .Some(point { latitude = latitude longitude = longitude })
+}
+
+/// The area a place covers: west, north, east, south.
+struct placeExtent {
+    west f64
+    north f64
+    east f64
+    south f64
+}
+
+/// A place on the map; two copies of the same place carry the same serial.
+struct place implements col.Cloner<place> {
+    serial u64
+    name String
+    detail String
+    category String
+    latitude f64
+    longitude f64
+    osmType String
+    osmId i64
+    extent Option<placeExtent>
+
+    fn Clone(self) place {
+        place {
+            serial = self.serial name = text.Copy(self.name) detail = text.Copy(self.detail) category = text.Copy(self.category)
+            latitude = self.latitude longitude = self.longitude osmType = text.Copy(self.osmType) osmId = self.osmId
+            extent = self.extent
+        }
+    }
+
+    fn key(self) String {
+        if self.osmId != 0 return self.osmType + format.I64(self.osmId)
+        formatCoordinates(self.latitude, self.longitude)
+    }
+
+    fn writeMembers(self, &out json.Writer) void {
+        out.SetMemberName("name")
+        out.AddStringValue(self.name)
+        out.SetMemberName("detail")
+        out.AddStringValue(self.detail)
+        out.SetMemberName("category")
+        out.AddStringValue(self.category)
+        out.SetMemberName("lat")
+        out.AddDoubleValue(self.latitude)
+        out.SetMemberName("lon")
+        out.AddDoubleValue(self.longitude)
+        out.SetMemberName("osm_type")
+        out.AddStringValue(self.osmType)
+        out.SetMemberName("osm_id")
+        out.AddIntValue(self.osmId)
+    }
+
+    fn writeJson(self, &out json.Writer) void {
+        out.BeginObject()
+        self.writeMembers(&out)
+        out.EndObject()
+    }
+
+    fn toJson(self) String {
+        var out = json.NewWriter(false)
+        self.writeJson(&out)
+        out.Text()
+    }
+
+    fn toVariant(self) sinty.Variant {
+        var bounds = sinty.NewVariantBuilder("ad")
+        match self.extent {
+            Some(area): {
+                bounds.Add(sinty.VariantDouble(area.west))
+                bounds.Add(sinty.VariantDouble(area.north))
+                bounds.Add(sinty.VariantDouble(area.east))
+                bounds.Add(sinty.VariantDouble(area.south))
+            }
+            None: {}
+        }
+        var made = sinty.NewVariantBuilder(placeType())
+        made.Add(sinty.VariantText(self.name))
+        made.Add(sinty.VariantText(self.detail))
+        made.Add(sinty.VariantText(self.category))
+        made.Add(sinty.VariantDouble(self.latitude))
+        made.Add(sinty.VariantDouble(self.longitude))
+        made.Add(sinty.VariantText(self.osmType))
+        made.Add(sinty.VariantInt64(self.osmId))
+        made.Add(bounds.End())
+        made.End()
+    }
+}
+
+fn placeType() String { "(sssddsxad)" }
+
+@threadlocal
+var placeSerial u64 = 0
+
+fn newPlace(name String, detail String, latitude f64, longitude f64) place {
+    const serial = placeSerial.Edit(fn(&held u64) u64 {
+        const next = held + 1
+        held = next
+        next
+    })
+    place {
+        serial = serial name = text.Copy(name) detail = text.Copy(detail) category = ""
+        latitude = latitude longitude = longitude osmType = "" osmId = 0 extent = .None
+    }
+}
+
+fn samePlace(first Option<place>, second Option<place>) bool { serialOf(first) == serialOf(second) }
+
+fn serialOf(where Option<place>) u64 {
+    match where {
+        Some(found): found.serial
+        None: 0
+    }
+}
+
+fn copyPlace(where Option<place>) Option<place> {
+    match where {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn placeFromVariant(value sinty.Variant) place {
+    var made = newPlace(value.At(0).Text(), value.At(1).Text(), value.At(3).Double(), value.At(4).Double())
+    made.category = value.At(2).Text()
+    made.osmType = value.At(5).Text()
+    made.osmId = value.At(6).Int64()
+    const bounds = value.At(7)
+    if bounds.Len() == 4 {
+        made.extent = .Some(placeExtent {
+            west = bounds.At(0).Double() north = bounds.At(1).Double() east = bounds.At(2).Double() south = bounds.At(3).Double()
+        })
+    }
+    made
+}
+
+/// Reads a number member of an object.
+fn takeReal(&object tree.Object, key String, fallback f64) f64 {
+    const value = object.Take(key) else { return fallback }
+    json.DoubleOf(value)
+}
+
+fn placeFromJson($object own tree.Object) place {
+    var held = object
+    const name = json.TakeText(&held, "name", "")
+    const detail = json.TakeText(&held, "detail", "")
+    const latitude = takeReal(&held, "lat", 0.0)
+    const longitude = takeReal(&held, "lon", 0.0)
+    var made = newPlace(name, detail, latitude, longitude)
+    made.category = json.TakeText(&held, "category", "")
+    made.osmType = json.TakeText(&held, "osm_type", "")
+    made.osmId = json.TakeInt(&held, "osm_id", 0)
+    made
+}

@@ -1,4 +1,4 @@
-project('singularity-maps', ['vala', 'c'],
+project('singularity-maps', 'c',
   version: '0.1.0',
   meson_version: '>= 0.59.0'
 )
@@ -7,47 +7,79 @@ i18n = import('i18n')
 add_project_arguments('-DGETTEXT_PACKAGE="singularity-maps"', language: 'c')
 subdir('po')
 
-gtk_dep   = dependency('sit-1')
-gee_dep   = dependency('gee-0.8')
-soup_dep  = dependency('libsoup-3.0')
-json_dep  = dependency('json-glib-1.0')
-posix_dep = meson.get_compiler('vala').find_library('posix')
-math_dep  = meson.get_compiler('c').find_library('m')
+foundation_binary = get_option('foundation_binary')
 
-libsingularity_dep = dependency('singularity-1.0',
-  fallback: ['libsingularity', 'libsingularity_dep']
-)
+if get_option('legacy_vala')
+  add_languages('vala', native: false)
 
-if not meson.is_subproject() and libsingularity_dep.type_name() == 'internal'
-  libsingularity_vapi_dir = join_paths(meson.project_build_root(), 'subprojects', 'libsingularity')
-  add_project_arguments(['--vapidir=' + libsingularity_vapi_dir], language: 'vala')
+  gtk_dep   = dependency('sit-1')
+
+  gee_dep   = dependency('gee-0.8')
+
+  soup_dep  = dependency('libsoup-3.0')
+
+  json_dep  = dependency('json-glib-1.0')
+
+  posix_dep = meson.get_compiler('vala').find_library('posix')
+
+  math_dep  = meson.get_compiler('c').find_library('m')
+
+  libsingularity_dep = dependency('singularity-1.0',
+    fallback: ['libsingularity', 'libsingularity_dep']
+  )
+
+  if not meson.is_subproject() and libsingularity_dep.type_name() == 'internal'
+    libsingularity_vapi_dir = join_paths(meson.project_build_root(), 'subprojects', 'libsingularity')
+    add_project_arguments(['--vapidir=' + libsingularity_vapi_dir], language: 'vala')
+  endif
+
+  gnome = import('gnome')
+
+  resources = gnome.compile_resources(
+    'singularity-maps-resources',
+    'resources/dev.sinty.maps.gresource.xml',
+    source_dir: meson.current_source_dir() / 'data' / 'icons',
+  )
+
+  executable('singularity-maps',
+    files('legacy/src/geo.vala', 'legacy/src/services.vala', 'legacy/src/mapview.vala', 'legacy/src/search.vala', 'legacy/src/window.vala', 'legacy/src/travel_bus.vala', 'legacy/src/together.vala', 'legacy/src/collab_bus.vala', 'legacy/src/app.vala', 'legacy/src/agent_intents.vala') + [resources],
+    dependencies: [gtk_dep, gee_dep, soup_dep, json_dep, posix_dep, math_dep, libsingularity_dep],
+    install: true
+  )
+
+  maps_test = executable('maps-test',
+    files('legacy/src/geo.vala', 'legacy/src/services.vala', 'legacy/tests/maps_test.vala'),
+    dependencies: [gee_dep, soup_dep, json_dep, posix_dep, math_dep, dependency('gio-2.0')],
+  )
+
+  test('maps', maps_test, env: ['MAPS_FIXTURES=' + meson.current_source_dir() / 'tests' / 'fixtures'])
+elif foundation_binary == ''
+  foundationc = find_program('foundationc')
+  custom_target('singularity-maps',
+    output: 'singularity-maps',
+    command: [foundationc, 'build', meson.current_source_dir() / 'singularity-maps',
+              '--backend', 'llvm', '-o', '@OUTPUT@'],
+    build_always_stale: true,
+    build_by_default: true,
+    install: true,
+    install_dir: get_option('bindir')
+  )
+else
+  install_data(foundation_binary,
+    rename: 'singularity-maps',
+    install_mode: 'rwxr-xr-x',
+    install_dir: get_option('bindir')
+  )
 endif
-
-gnome = import('gnome')
-resources = gnome.compile_resources(
-  'singularity-maps-resources',
-  'resources/dev.sinty.maps.gresource.xml',
-  source_dir: meson.current_source_dir() / 'data' / 'icons',
-)
-
-executable('singularity-maps',
-  files('src/geo.vala', 'src/services.vala', 'src/mapview.vala', 'src/search.vala', 'src/window.vala', 'src/travel_bus.vala', 'src/together.vala', 'src/collab_bus.vala', 'src/app.vala', 'src/agent_intents.vala') + [resources],
-  dependencies: [gtk_dep, gee_dep, soup_dep, json_dep, posix_dep, math_dep, libsingularity_dep],
-  install: true
-)
-
-maps_test = executable('maps-test',
-  files('src/geo.vala', 'src/services.vala', 'tests/maps_test.vala'),
-  dependencies: [gee_dep, soup_dep, json_dep, posix_dep, math_dep, dependency('gio-2.0')],
-)
-test('maps', maps_test, env: ['MAPS_FIXTURES=' + meson.current_source_dir() / 'tests' / 'fixtures'])
 
 install_data('data/search-providers/dev.sinty.maps.ini',
   install_dir: get_option('datadir') / 'singularity' / 'search-providers'
 )
 
 service_conf = configuration_data()
+
 service_conf.set('bindir', get_option('prefix') / get_option('bindir'))
+
 configure_file(
   input: 'data/dev.sinty.maps.service.in',
   output: 'dev.sinty.maps.service',
@@ -65,11 +97,30 @@ install_data('data/dev.sinty.maps.desktop',
   install_dir: get_option('datadir') / 'applications'
 )
 
+install_data(
+  'data/icons/symbolic/maps-arrive-symbolic.svg',
+  'data/icons/symbolic/maps-bike-symbolic.svg',
+  'data/icons/symbolic/maps-car-symbolic.svg',
+  'data/icons/symbolic/maps-directions-symbolic.svg',
+  'data/icons/symbolic/maps-layers-symbolic.svg',
+  'data/icons/symbolic/maps-roundabout-symbolic.svg',
+  'data/icons/symbolic/maps-start-symbolic.svg',
+  'data/icons/symbolic/maps-swap-symbolic.svg',
+  'data/icons/symbolic/maps-turn-left-symbolic.svg',
+  'data/icons/symbolic/maps-turn-right-symbolic.svg',
+  'data/icons/symbolic/maps-turn-slight-left-symbolic.svg',
+  'data/icons/symbolic/maps-turn-slight-right-symbolic.svg',
+  'data/icons/symbolic/maps-uturn-symbolic.svg',
+  'data/icons/symbolic/maps-walk-symbolic.svg',
+  install_dir: get_option('datadir') / 'singularity-maps' / 'icons'
+)
+
 install_data('data/icons/dev.sinty.maps.svg',
   install_dir: get_option('datadir') / 'icons' / 'hicolor' / 'scalable' / 'apps'
 )
 
 iride = find_program('iride', required: get_option('iride'))
+
 if iride.found()
   custom_target('iride-icon',
     input: 'data/icons/iride/iride.json',

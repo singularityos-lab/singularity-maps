@@ -1,0 +1,741 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.json as json
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.fs
+import std.json as tree
+import std.text
+import texts
+
+fn userAgent() String { "SingularityMaps/0.1 (+https://github.com/singularityos-lab)" }
+
+fn firstLanguage() String {
+    var names = gio.LanguageNames()
+    const first = names.PopFront() else { return "C" }
+    first
+}
+
+/// Reads an address and gives its JSON text, or what went wrong.
+fn fetchJson(url String, $done fn($Result<String, String>) void) void {
+    var request = sinty.NewHttpCall("GET", url)
+    request.TimeoutSeconds = 20
+    request.SetHeader("User-Agent", userAgent())
+    const language = firstLanguage()
+    if language != "C" {
+        request.SetHeader("Accept-Language", texts.Replace(texts.Split(language, 46).At(0), "_", "-") + ",en;q=0.5")
+    }
+    sinty.SendHttp($request, fn(result Result<sinty.HttpAnswer, String>) void capture($done) {
+        match result {
+            Ok(answer): {
+                if answer.Status != 200 {
+                    done(.Err(i18n.Fill1(texts.Replace(tr("The service answered with an error (HTTP %u)."), "%u", "%d"), number(answer.Status))))
+                    return
+                }
+                done(.Ok(answer.Text()))
+            }
+            Err(problem): done(.Err(text.Copy(problem)))
+        }
+    })
+}
+
+fn categoryLabel(key String, value String) String {
+    if value == "restaurant" return tr("Restaurant")
+    if value == "cafe" return tr("Café")
+    if value == "bar" || value == "pub" return tr("Bar")
+    if value == "hotel" return tr("Hotel")
+    if value == "museum" return tr("Museum")
+    if value == "station" return tr("Station")
+    if value == "supermarket" return tr("Supermarket")
+    if value == "pharmacy" return tr("Pharmacy")
+    if value == "hospital" return tr("Hospital")
+    if value == "school" return tr("School")
+    if value == "university" return tr("University")
+    if value == "park" return tr("Park")
+    if value == "city" return tr("City")
+    if value == "town" return tr("Town")
+    if value == "village" return tr("Village")
+    if value == "country" return tr("Country")
+    if value == "state" return tr("Region")
+    if key == "highway" return tr("Street")
+    if key == "building" || key == "house" return tr("Address")
+    texts.Replace(value, "_", " ")
+}
+
+fn takeEntry(&list tree.Array) Option<own tree.Object> {
+    while true {
+        const next = list.PopFront() else { return .None }
+        match next {
+            Object(found): { return .Some($found) }
+            _: {}
+        }
+    }
+    .None
+}
+
+fn realsOf($list own tree.Array) col.Vec<f64> {
+    var held = list
+    var found = col.NewVec<f64>()
+    while true {
+        const next = held.PopFront() else { break }
+        found.Push(json.DoubleOf(next))
+    }
+    found
+}
+
+fn objectOf(source String) Option<own tree.Object> {
+    const parsed = tree.Parse(source) else { return .None }
+    match parsed {
+        Object(found): .Some($found)
+        _: .None
+    }
+}
+
+fn joinParts(parts texts.List, separator String) String { texts.Join(parts, separator) }
+
+fn parseSearch(source String) col.Vec<place> {
+    var list = col.NewVec<place>()
+    const parsed = objectOf(source) else { return list }
+    var root = parsed
+    const taken = json.TakeArray(&root, "features") else { return list }
+    var features = taken
+    while true {
+        const next = takeEntry(&features) else { break }
+        var feature = next
+        const described = json.TakeObject(&feature, "properties") else { continue }
+        var properties = described
+        const drawn = json.TakeObject(&feature, "geometry") else { continue }
+        var geometry = drawn
+        const ends = json.TakeArray(&geometry, "coordinates") else { continue }
+        const position = realsOf($ends)
+        if position.Len() < 2 continue
+        var name = json.TakeText(&properties, "name", "")
+        const street = json.TakeText(&properties, "street", "")
+        const house = json.TakeText(&properties, "housenumber", "")
+        const address = if house != "" { street + " " + house } else { text.Copy(street) }
+        if name == "" && street != "" { name = text.Copy(address) }
+        var parts = texts.NewList()
+        if street != "" && !text.Contains(name, street) { parts.Append(text.Copy(address)) }
+        for key in ["postcode", "city", "state", "country"] {
+            const value = json.TakeText(&properties, key, "")
+            if value != "" && value != name { parts.Append(text.Copy(value)) }
+        }
+        var made = newPlace(if name != "" { text.Copy(name) } else { tr("Unnamed Place") }, joinParts(parts, ", "),
+            col.RealAt(position, 1), col.RealAt(position, 0))
+        const kind = json.TakeText(&properties, "osm_key", "")
+        made.category = categoryLabel(kind, json.TakeText(&properties, "osm_value", ""))
+        made.osmType = json.TakeText(&properties, "osm_type", "")
+        made.osmId = json.TakeInt(&properties, "osm_id", 0)
+        match json.TakeArray(&properties, "extent") {
+            Some(sides): {
+                const area = realsOf($sides)
+                if area.Len() == 4 {
+                    made.extent = .Some(placeExtent {
+                        west = col.RealAt(area, 0) north = col.RealAt(area, 1) east = col.RealAt(area, 2) south = col.RealAt(area, 3)
+                    })
+                }
+            }
+            None: {}
+        }
+        list.Push($made)
+    }
+    list
+}
+
+/// Finds places by name, address or typed coordinates, near a point first.
+fn searchPlaces(query String, latitude f64, longitude f64, $done fn($Result<col.Vec<place>, String>) void) void {
+    match parseCoordinates(query) {
+        Some(typed): {
+            var only = col.NewVec<place>()
+            only.Push(newPlace(formatCoordinates(typed.latitude, typed.longitude), tr("Coordinates"), typed.latitude, typed.longitude))
+            done(.Ok($only))
+            return
+        }
+        None: {}
+    }
+    const language = texts.Split(firstLanguage(), 95).At(0)
+    var option = ""
+    for known in ["en", "de", "fr", "it"] {
+        if known == language { option = "&lang=" + language }
+    }
+    const url = "https://photon.komoot.io/api/?limit=12&q=" + gio.UriEscapeString(query, "", false) +
+        "&lat=" + reals.Fixed(latitude, 4) + "&lon=" + reals.Fixed(longitude, 4) + option
+    fetchJson(url, fn($result Result<String, String>) void capture($done) {
+        match result {
+            Ok(answer): done(.Ok(parseSearch(answer)))
+            Err(problem): done(.Err($problem))
+        }
+    })
+}
+
+fn afterPrefix(value String, prefix String) String {
+    if !text.StartsWith(value, prefix) return text.Copy(value)
+    texts.Slice(value, text.ByteLen(prefix), text.ByteLen(value))
+}
+
+fn parseReverse(source String, latitude f64, longitude f64) place {
+    const parsed = objectOf(source) else { return newPlace(formatCoordinates(latitude, longitude), "", latitude, longitude) }
+    var root = parsed
+    var road = ""
+    var house = ""
+    match json.TakeObject(&root, "address") {
+        Some(found): {
+            var address = found
+            road = json.TakeText(&address, "road", "")
+            house = json.TakeText(&address, "house_number", "")
+        }
+        None: {}
+    }
+    var name = json.TakeText(&root, "name", "")
+    if name == "" {
+        name = if road == "" { formatCoordinates(latitude, longitude) } else { if house != "" { road + " " + house } else { text.Copy(road) } }
+    }
+    const detail = afterPrefix(json.TakeText(&root, "display_name", ""), name + ", ")
+    var made = newPlace(name, detail, latitude, longitude)
+    const kind = json.TakeText(&root, "category", "")
+    made.category = categoryLabel(kind, json.TakeText(&root, "type", ""))
+    const element = json.TakeText(&root, "osm_type", "")
+    if element != "" { made.osmType = texts.Upper(texts.Slice(element, 0, 1)) }
+    made.osmId = json.TakeInt(&root, "osm_id", 0)
+    made
+}
+
+/// Finds the address or the place at a point.
+fn placeAt(latitude f64, longitude f64, zoom i32, $done fn($Result<place, String>) void) void {
+    const level = if zoom < 3 { 3 } else { if zoom > 18 { 18 } else { zoom } }
+    const url = "https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&zoom=" + number(level) +
+        "&lat=" + reals.Fixed(latitude, 6) + "&lon=" + reals.Fixed(longitude, 6)
+    fetchJson(url, fn($result Result<String, String>) void capture($done, latitude, longitude) {
+        match result {
+            Ok(answer): {
+                const refused = match objectOf(answer) {
+                    Some(found): hasMember($found, "error")
+                    None: true
+                }
+                if refused {
+                    done(.Ok(newPlace(formatCoordinates(latitude, longitude), "", latitude, longitude)))
+                    return
+                }
+                done(.Ok(parseReverse(answer, latitude, longitude)))
+            }
+            Err(problem): done(.Err($problem))
+        }
+    })
+}
+
+fn hasMember($object own tree.Object, key String) bool {
+    var held = object
+    held.Take(key).IsSome()
+}
+
+/// How a route is travelled.
+enum travelMode {
+    Car
+    Bike
+    Foot
+}
+
+methods travelMode {
+    fn profile(self) String {
+        match self {
+            Car: "routed-car"
+            Bike: "routed-bike"
+            Foot: "routed-foot"
+        }
+    }
+
+    fn label(self) String {
+        match self {
+            Car: tr("Car")
+            Bike: tr("Bike")
+            Foot: tr("Walk")
+        }
+    }
+
+    fn index(self) i32 {
+        match self {
+            Car: 0
+            Bike: 1
+            Foot: 2
+        }
+    }
+
+    fn id(self) String {
+        match self {
+            Car: "car"
+            Bike: "bike"
+            Foot: "foot"
+        }
+    }
+}
+
+fn travelModeAt(index i32) travelMode {
+    if index == 1 return .Bike
+    if index == 2 return .Foot
+    .Car
+}
+
+/// One instruction of a route.
+struct routeStep implements col.Cloner<routeStep> {
+    text String
+    distance f64
+    icon String
+
+    fn Clone(self) routeStep { routeStep { text = text.Copy(self.text) distance = self.distance icon = text.Copy(self.icon) } }
+}
+
+/// A way between two places; the points are latitude and longitude in turn.
+struct route implements col.Cloner<route> {
+    distance f64
+    duration f64
+    points col.Vec<f64>
+    steps col.Vec<routeStep>
+    south f64
+    north f64
+    west f64
+    east f64
+
+    fn Clone(self) route {
+        route {
+            distance = self.distance duration = self.duration points = copyReals(self.points) steps = col.CloneVec(self.steps)
+            south = self.south north = self.north west = self.west east = self.east
+        }
+    }
+
+    fn toVariant(self) sinty.Variant {
+        var list = sinty.NewVariantBuilder("a(sds)")
+        self.steps.Each(fn(index i32, step routeStep) void capture(&list) {
+            discard index
+            list.Add(sinty.VariantTuple3(sinty.VariantText(step.text), sinty.VariantDouble(step.distance), sinty.VariantText(step.icon)))
+        })
+        var made = sinty.NewVariantBuilder(routeType())
+        made.Add(sinty.VariantDouble(self.distance))
+        made.Add(sinty.VariantDouble(self.duration))
+        made.Add(realsVariant(self.points))
+        made.Add(list.End())
+        made.Add(sinty.VariantDouble(self.south))
+        made.Add(sinty.VariantDouble(self.north))
+        made.Add(sinty.VariantDouble(self.west))
+        made.Add(sinty.VariantDouble(self.east))
+        made.End()
+    }
+}
+
+fn routeType() String { "(ddada(sds)dddd)" }
+
+fn copyReals(source col.Vec<f64>) col.Vec<f64> {
+    var copied = col.NewVec<f64>()
+    var index = 0
+    while index < source.Len() {
+        copied.Push(col.RealAt(source, index))
+        index += 1
+    }
+    copied
+}
+
+fn realsVariant(values col.Vec<f64>) sinty.Variant {
+    var list = sinty.NewVariantBuilder("ad")
+    var index = 0
+    while index < values.Len() {
+        list.Add(sinty.VariantDouble(col.RealAt(values, index)))
+        index += 1
+    }
+    list.End()
+}
+
+fn realsFromVariant(value sinty.Variant) col.Vec<f64> {
+    var found = col.NewVec<f64>()
+    var index = 0
+    while index < value.Len() {
+        found.Push(value.At(index).Double())
+        index += 1
+    }
+    found
+}
+
+fn routeFromVariant(value sinty.Variant) route {
+    var steps = col.NewVec<routeStep>()
+    const list = value.At(3)
+    var index = 0
+    while index < list.Len() {
+        const entry = list.At(index)
+        steps.Push(routeStep { text = entry.At(0).Text() distance = entry.At(1).Double() icon = entry.At(2).Text() })
+        index += 1
+    }
+    route {
+        distance = value.At(0).Double() duration = value.At(1).Double() points = realsFromVariant(value.At(2)) steps = steps
+        south = value.At(4).Double() north = value.At(5).Double() west = value.At(6).Double() east = value.At(7).Double()
+    }
+}
+
+fn ordinal(value i64) String {
+    if value == 1 return tr("first")
+    if value == 2 return tr("second")
+    if value == 3 return tr("third")
+    if value == 4 return tr("fourth")
+    number(whole(reals.Of(value)))
+}
+
+/// The words and the symbol of a turn.
+struct turnShape {
+    words String
+    icon String
+}
+
+fn turnOf(modifier String) turnShape {
+    if modifier == "left" return turnShape { words = tr("left") icon = "maps-turn-left-symbolic" }
+    if modifier == "slight left" return turnShape { words = tr("slightly left") icon = "maps-turn-slight-left-symbolic" }
+    if modifier == "sharp left" return turnShape { words = tr("sharp left") icon = "maps-turn-left-symbolic" }
+    if modifier == "right" return turnShape { words = tr("right") icon = "maps-turn-right-symbolic" }
+    if modifier == "slight right" return turnShape { words = tr("slightly right") icon = "maps-turn-slight-right-symbolic" }
+    if modifier == "sharp right" return turnShape { words = tr("sharp right") icon = "maps-turn-right-symbolic" }
+    if modifier == "uturn" return turnShape { words = tr("around") icon = "maps-uturn-symbolic" }
+    turnShape { words = tr("straight") icon = "go-up-symbolic" }
+}
+
+/// Puts one step of the routing service into words.
+fn instruction(&step tree.Object) routeStep {
+    var kind = ""
+    var modifier = ""
+    var leaving i64 = 0
+    match json.TakeObject(&step, "maneuver") {
+        Some(found): {
+            var maneuver = found
+            kind = json.TakeText(&maneuver, "type", "")
+            modifier = json.TakeText(&maneuver, "modifier", "")
+            leaving = json.TakeInt(&maneuver, "exit", 0)
+        }
+        None: {}
+    }
+    const road = json.TakeText(&step, "name", "")
+    const onto = if road != "" { i18n.Fill1(tr(" onto %s"), road) } else { "" }
+    const turn = turnOf(modifier)
+    if kind == "depart" {
+        return routeStep { text = if road != "" { i18n.Fill1(tr("Head out on %s"), road) } else { tr("Head out") } distance = 0.0 icon = "maps-start-symbolic" }
+    }
+    if kind == "arrive" return routeStep { text = tr("You have arrived") distance = 0.0 icon = "maps-arrive-symbolic" }
+    if kind == "roundabout" || kind == "rotary" {
+        const words = if leaving > 0 {
+            i18n.Fill2(tr("At the roundabout take the %s exit%s"), ordinal(leaving), onto)
+        } else { tr("Enter the roundabout") }
+        return routeStep { text = words distance = 0.0 icon = "maps-roundabout-symbolic" }
+    }
+    if kind == "continue" || kind == "new name" {
+        const words = if road != "" { i18n.Fill1(tr("Continue on %s"), road) } else { tr("Continue") }
+        return routeStep { text = words distance = 0.0 icon = "go-up-symbolic" }
+    }
+    routeStep { text = turnWords(kind, modifier, turn.words, onto) distance = 0.0 icon = text.Copy(turn.icon) }
+}
+
+fn turnWords(kind String, modifier String, direction String, onto String) String {
+    if kind == "merge" return i18n.Fill2(tr("Merge %s%s"), direction, onto)
+    if kind == "fork" return i18n.Fill2(tr("Keep %s%s"), direction, onto)
+    if kind == "end of road" return i18n.Fill2(tr("At the end of the road turn %s%s"), direction, onto)
+    if kind == "on ramp" return i18n.Fill1(tr("Take the ramp%s"), onto)
+    if kind == "off ramp" return i18n.Fill1(tr("Take the exit%s"), onto)
+    if modifier == "straight" || modifier == "" return i18n.Fill1(tr("Go straight%s"), onto)
+    i18n.Fill2(tr("Turn %s%s"), direction, onto)
+}
+
+fn noRoute() String { tr("No route was found between these places.") }
+
+fn parseRoute(source String) Result<route, String> {
+    const parsed = objectOf(source) else { return .Err(noRoute()) }
+    var root = parsed
+    if json.TakeText(&root, "code", "") != "Ok" return .Err(noRoute())
+    const routes = json.TakeArray(&root, "routes") else { return .Err(noRoute()) }
+    var choices = routes
+    const first = takeEntry(&choices) else { return .Err(noRoute()) }
+    var chosen = first
+    var made = route {
+        distance = takeReal(&chosen, "distance", 0.0) duration = takeReal(&chosen, "duration", 0.0)
+        points = col.NewVec<f64>() steps = col.NewVec<routeStep>() south = 90.0 north = -90.0 west = 180.0 east = -180.0
+    }
+    match json.TakeObject(&chosen, "geometry") {
+        Some(found): {
+            var geometry = found
+            match json.TakeArray(&geometry, "coordinates") {
+                Some(list): readPath(&made, $list)
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const parts = json.TakeArray(&chosen, "legs") else { return .Ok($made) }
+    var legs = parts
+    while true {
+        const next = takeEntry(&legs) else { break }
+        var leg = next
+        const list = json.TakeArray(&leg, "steps") else { continue }
+        var steps = list
+        while true {
+            const entry = takeEntry(&steps) else { break }
+            var step = entry
+            const length = takeReal(&step, "distance", 0.0)
+            var words = instruction(&step)
+            words.distance = length
+            made.steps.Push($words)
+        }
+    }
+    .Ok($made)
+}
+
+fn readPath(&made route, $list own tree.Array) void {
+    var held = list
+    while true {
+        const next = held.PopFront() else { break }
+        const pair = match next {
+            Array(found): realsOf($found)
+            _: { continue }
+        }
+        if pair.Len() < 2 continue
+        const longitude = col.RealAt(pair, 0)
+        const latitude = col.RealAt(pair, 1)
+        made.points.Push(latitude)
+        made.points.Push(longitude)
+        made.south = reals.Smaller(made.south, latitude)
+        made.north = reals.Larger(made.north, latitude)
+        made.west = reals.Smaller(made.west, longitude)
+        made.east = reals.Larger(made.east, longitude)
+    }
+}
+
+/// Asks the routing service for the way between two places.
+fn findRoute(from place, to place, mode travelMode, $done fn($Result<route, String>) void) void {
+    const url = "https://routing.openstreetmap.de/" + mode.profile() + "/route/v1/driving/" +
+        reals.Fixed(from.longitude, 6) + "," + reals.Fixed(from.latitude, 6) + ";" +
+        reals.Fixed(to.longitude, 6) + "," + reals.Fixed(to.latitude, 6) + "?overview=full&geometries=geojson&steps=true"
+    fetchJson(url, fn($result Result<String, String>) void capture($done) {
+        match result {
+            Ok(answer): done(parseRoute(answer))
+            Err(problem): done(.Err($problem))
+        }
+    })
+}
+
+/// The starred places, kept in a file.
+struct favorites {
+    places col.Vec<place>
+    path String
+
+    fn has(self, where place) bool { self.indexOf(where.key()) >= 0 }
+
+    fn indexOf(self, key String) i32 {
+        var found = -1
+        self.places.Each(fn(index i32, kept place) void capture(key, &found) {
+            if found < 0 && text.Equal(kept.key(), key) { found = index }
+        })
+        found
+    }
+
+    fn save(self) void {
+        var out = json.NewWriter(true)
+        out.BeginArray()
+        self.places.Each(fn(index i32, kept place) void capture(&out) {
+            discard index
+            kept.writeJson(&out)
+        })
+        out.EndArray()
+        if !system.EnsureDirectory(gio.PathDirname(self.path)) return
+        fs.WriteTextAtomic(self.path, out.Text(), 16777216) else { return }
+    }
+
+    /// Adds a place, or takes it away when it is there.
+    fn toggle(&self, where place) void {
+        const at = self.indexOf(where.key())
+        if at >= 0 {
+            discard self.places.Remove(at)
+        } else {
+            self.places.Push(where.Clone())
+        }
+        self.save()
+    }
+}
+
+fn favoritesPath() String { gio.XdgUserDataDir() + "/singularity/maps/places.json" }
+
+fn openFavorites(file String) favorites {
+    var kept = favorites { places = col.NewVec<place>() path = text.Copy(file) }
+    const source = sinty.TryReadTextFile(file) else { return kept }
+    const parsed = tree.Parse(source) else { return kept }
+    var list = match parsed {
+        Array(found): found
+        _: { return kept }
+    }
+    while true {
+        const next = takeEntry(&list) else { break }
+        kept.places.Push(placeFromJson($next))
+    }
+    kept
+}
+
+/// Where the device is, and how sure the answer is, in meters.
+struct location {
+    latitude f64
+    longitude f64
+    accuracy f64
+}
+
+fn geoClue() String { "org.freedesktop.GeoClue2" }
+
+/// One question to the location service.
+struct locating {
+    bus sinty.Bus
+    client String
+    subscription u32
+    deadline u32
+    done fn($Result<location, String>) void
+}
+
+struct locatorTable {
+    next i32
+    asked col.Map<locating>
+}
+
+@threadlocal
+var locator locatorTable = locatorTable { next = 0 asked = col.NewMap<locating>() }
+
+/// Asks the location service where the device is, once.
+fn locateDevice($done fn($Result<location, String>) void) void {
+    match parseCoordinates(gio.Getenv("SINGULARITY_LOCATION")) {
+        Some(fixed): {
+            done(.Ok(location { latitude = fixed.latitude longitude = fixed.longitude accuracy = 10.0 }))
+            return
+        }
+        None: {}
+    }
+    const bus = sinty.SystemBusResult() else problem {
+        done(.Err(problem))
+        return
+    }
+    const shared = bus.Share()
+    bus.Call(geoClue(), "/org/freedesktop/GeoClue2/Manager", "org.freedesktop.GeoClue2.Manager", "GetClient",
+        sinty.VariantTuple0(), 10000, fn(reply Option<sinty.Variant>, problem String) void capture(var $done, $shared) {
+            var finish = replace done with fn($result Result<location, String>) void { discard result }
+            match reply {
+                Some(found): {
+                    var pending Option<locating> = .Some(locating {
+                        bus = shared.Share() client = found.At(0).Text() subscription = 0 deadline = 0 done = $finish
+                    })
+                    const id = locator.Edit(fn(&held locatorTable) String capture(&pending) {
+                        held.next += 1
+                        const key = number(held.next)
+                        match replace pending with .None {
+                            Some(asked): held.asked.Set(key, $asked)
+                            None: {}
+                        }
+                        key
+                    })
+                    prepareLocation(id)
+                }
+                None: finish(.Err(text.Copy(problem)))
+            }
+        })
+}
+
+fn locatorBus(id String) Option<sinty.Bus> {
+    locator.With(fn(held locatorTable) Option<sinty.Bus> capture(id) {
+        var found Option<sinty.Bus> = .None
+        discard held.asked.Visit(id, fn(asked locating) void capture(&found) { found = .Some(asked.bus.Share()) })
+        found
+    })
+}
+
+fn locatorClient(id String) String {
+    locator.With(fn(held locatorTable) String capture(id) {
+        var found = ""
+        discard held.asked.Visit(id, fn(asked locating) void capture(&found) { found = text.Copy(asked.client) })
+        found
+    })
+}
+
+fn finishLocation(id String, $result Result<location, String>) void {
+    const finished = locator.Edit(fn(&held locatorTable) Option<locating> capture(id) { held.asked.Remove(id) }) else { return }
+    var ending = finished
+    if ending.deadline != 0 { discard sit.RemoveSource(ending.deadline) }
+    if ending.subscription != 0 { ending.bus.Unsubscribe(ending.subscription) }
+    ending.bus.Call(geoClue(), ending.client, "org.freedesktop.GeoClue2.Client", "Stop", sinty.VariantTuple0(), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void {
+            discard reply
+            discard problem
+        })
+    const done = replace ending.done with fn($result Result<location, String>) void { discard result }
+    done($result)
+}
+
+fn setLocationProperty(id String, name String, value sinty.Variant, $next fn() void) void {
+    const bus = locatorBus(id) else { return }
+    const asked = text.Copy(id)
+    bus.Call(geoClue(), locatorClient(id), "org.freedesktop.DBus.Properties", "Set",
+        sinty.VariantTuple3(sinty.VariantText("org.freedesktop.GeoClue2.Client"), sinty.VariantText(name), sinty.VariantBoxed(value)),
+        5000, fn(reply Option<sinty.Variant>, problem String) void capture($next, $asked) {
+            if reply.IsNone() {
+                finishLocation(asked, .Err(text.Copy(problem)))
+                return
+            }
+            next()
+        })
+}
+
+fn prepareLocation(id String) void {
+    const asked = text.Copy(id)
+    setLocationProperty(id, "DesktopId", sinty.VariantText(mapsId()), fn() void capture($asked) {
+        const again = text.Copy(asked)
+        setLocationProperty(asked, "RequestedAccuracyLevel", sinty.VariantUint32(8), fn() void capture($again) { startLocation(again) })
+    })
+}
+
+fn startLocation(id String) void {
+    const bus = locatorBus(id) else { return }
+    const client = locatorClient(id)
+    const heard = text.Copy(id)
+    const subscription = bus.Subscribe(geoClue(), "org.freedesktop.GeoClue2.Client", "LocationUpdated", client, "",
+        fn(sender String, parameters sinty.Variant) void capture($heard) {
+            discard sender
+            readLocation(heard, parameters.At(1).Text())
+        })
+    const late = text.Copy(id)
+    const deadline = sit.AddTimeoutSeconds(sit.PriorityDefault(), 20, fn() bool capture($late) {
+        locator.Edit(fn(&held locatorTable) void capture(late) {
+            discard held.asked.Edit(late, fn(&asked locating) void { asked.deadline = 0 })
+        })
+        finishLocation(late, .Err(tr("Couldn't find your location.")))
+        false
+    })
+    locator.Edit(fn(&held locatorTable) void capture(id, subscription, deadline) {
+        discard held.asked.Edit(id, fn(&asked locating) void capture(subscription, deadline) {
+            asked.subscription = subscription
+            asked.deadline = deadline
+        })
+    })
+    const started = text.Copy(id)
+    bus.Call(geoClue(), client, "org.freedesktop.GeoClue2.Client", "Start", sinty.VariantTuple0(), 10000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($started) {
+            if reply.IsNone() { finishLocation(started, .Err(text.Copy(problem))) }
+        })
+}
+
+fn readLocation(id String, path String) void {
+    const bus = locatorBus(id) else { return }
+    const asked = text.Copy(id)
+    bus.Call(geoClue(), path, "org.freedesktop.DBus.Properties", "GetAll",
+        sinty.VariantTuple1(sinty.VariantText("org.freedesktop.GeoClue2.Location")), 5000,
+        fn(reply Option<sinty.Variant>, problem String) void capture($asked) {
+            match reply {
+                Some(found): finishLocation(asked, locationOf(found.At(0)))
+                None: finishLocation(asked, .Err(text.Copy(problem)))
+            }
+        })
+}
+
+fn locationOf(properties sinty.Variant) Result<location, String> {
+    const latitude = properties.Lookup("Latitude") else { return .Err(tr("Couldn't find your location.")) }
+    const longitude = properties.Lookup("Longitude") else { return .Err(tr("Couldn't find your location.")) }
+    const accuracy = properties.Lookup("Accuracy") else { return .Err(tr("Couldn't find your location.")) }
+    .Ok(location { latitude = latitude.Double() longitude = longitude.Double() accuracy = accuracy.Double() })
+}

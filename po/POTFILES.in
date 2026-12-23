@@ -1,6 +1,6 @@
-src/app.vala
-src/window.vala
-src/services.vala
-src/geo.vala
-src/mapview.vala
-src/search.vala
+legacy/src/app.vala
+legacy/src/window.vala
+legacy/src/services.vala
+legacy/src/geo.vala
+legacy/src/mapview.vala
+legacy/src/search.vala

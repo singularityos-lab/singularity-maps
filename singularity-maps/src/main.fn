@@ -1,0 +1,12 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-maps", i18n.ProgramLocaleDirectory())
+    sinty.RunApp<mapsApp>(mapsId(), "singularity-maps", tr("Maps"), true, args, fn(host sinty.AppHost) mapsApp {
+        keepHost(host)
+        mapsApp { held = true }
+    })
+}

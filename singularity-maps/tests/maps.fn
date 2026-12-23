@@ -1,0 +1,97 @@
+package main
+
+import reals
+import sinty.collections as col
+import std.fs
+import texts
+
+fn placesAnswer() String {
+    "{\"features\":[{\"geometry\":{\"coordinates\":[9.19,45.4642],\"type\":\"Point\"},\"type\":\"Feature\",\"properties\":{\"osm_typ" +
+    "e\":\"R\",\"osm_id\":44915,\"extent\":[9.04,45.54,9.28,45.38],\"country\":\"Italia\",\"osm_key\":\"place\",\"city\":\"Milano\",\"o" +
+    "sm_value\":\"city\",\"name\":\"Milano\",\"state\":\"Lombardia\"}},{\"geometry\":{\"coordinates\":[9.1916,45.4641],\"type\":\"Poi" +
+    "nt\"},\"type\":\"Feature\",\"properties\":{\"osm_type\":\"N\",\"osm_id\":1,\"country\":\"Italia\",\"osm_key\":\"amenity\",\"city\":\"M" +
+    "ilano\",\"street\":\"Piazza del Duomo\",\"housenumber\":\"1\",\"osm_value\":\"cafe\",\"postcode\":\"20122\"}}],\"type\":\"FeatureC" +
+    "ollection\"}"
+}
+
+fn addressAnswer() String {
+    "{\"osm_type\":\"way\",\"osm_id\":123,\"category\":\"highway\",\"type\":\"residential\",\"name\":\"\",\"display_name\":\"Via Roma 12" +
+    ", Centro, Torino, Italia\",\"address\":{\"road\":\"Via Roma\",\"house_number\":\"12\",\"city\":\"Torino\"}}"
+}
+
+fn routeAnswer() String {
+    "{\"code\":\"Ok\",\"routes\":[{\"distance\":1523.4,\"duration\":312.5,\"geometry\":{\"type\":\"LineString\",\"coordinates\":[[9.1" +
+    "9,45.46],[9.195,45.462],[9.2,45.465]]},\"legs\":[{\"steps\":[{\"name\":\"Via Torino\",\"distance\":800,\"maneuver\":{\"type" +
+    "\":\"depart\",\"modifier\":\"right\"}},{\"name\":\"Corso Magenta\",\"distance\":700,\"maneuver\":{\"type\":\"turn\",\"modifier\":\"l" +
+    "eft\"}},{\"name\":\"\",\"distance\":0,\"maneuver\":{\"type\":\"roundabout\",\"modifier\":\"right\",\"exit\":2}},{\"name\":\"\",\"dista" +
+    "nce\":0,\"maneuver\":{\"type\":\"arrive\",\"modifier\":\"left\"}}]}]}]}"
+}
+
+fn close(left f64, right f64, room f64) bool { reals.Abs(left - right) < room }
+
+fn holds(value String, part String) bool { texts.Cut(value, part).Found }
+
+test "/maps/geo" {
+    const x = longitudeToX(9.19, 12.0)
+    const y = latitudeToY(45.4642, 12.0)
+    assert(close(xToLongitude(x, 12.0), 9.19, 0.000000001))
+    assert(close(yToLatitude(y, 12.0), 45.4642, 0.000000001))
+    assert(reals.Floor(x / tileSide()) == 2152.0 && reals.Floor(y / tileSide()) == 1465.0)
+    assert(close(groundDistance(45.4642, 9.19, 41.9028, 12.4964), 477000.0, 3000.0))
+    const comma = parseCoordinates("45.46, 9.19") else { panic("a pair with a comma is not read") }
+    assert(comma.latitude == 45.46 && comma.longitude == 9.19)
+    const blank = parseCoordinates("-33.86 151.21") else { panic("a pair with a space is not read") }
+    assert(blank.latitude == -33.86)
+    assert(parseCoordinates("95, 10").IsNone())
+    assert(parseCoordinates("Milano").IsNone())
+}
+
+test "/maps/photon" {
+    const list = parseSearch(placesAnswer())
+    assert(list.Len() == 2)
+    const first = col.At(list, 0)
+    assert(first.name == "Milano" && first.detail == "Lombardia, Italia")
+    assert(first.extent.IsSome())
+    const second = col.At(list, 1)
+    assert(second.name == "Piazza del Duomo 1" && second.category != "")
+    assert(holds(second.detail, "20122"))
+}
+
+test "/maps/reverse" {
+    const found = parseReverse(addressAnswer(), 45.07, 7.68)
+    assert(found.name == "Via Roma 12")
+    assert(found.detail == "Centro, Torino, Italia")
+    assert(found.osmType == "W" && found.osmId == 123)
+}
+
+test "/maps/route" {
+    const found = parseRoute(routeAnswer()) else { panic("the route is not read") }
+    assert(found.points.Len() == 6 && col.RealAt(found.points, 0) == 45.46 && col.RealAt(found.points, 1) == 9.19)
+    assert(found.steps.Len() == 4)
+    assert(holds(col.At(found.steps, 0).text, "Via Torino"))
+    assert(holds(col.At(found.steps, 1).text, "Corso Magenta"))
+    assert(col.At(found.steps, 2).icon == "maps-roundabout-symbolic")
+    assert(found.south == 45.46 && found.north == 45.465)
+}
+
+test "/maps/favorites" {
+    const path = "maps-favorites-test.json"
+    var kept = openFavorites(path)
+    const home = newPlace("Home", "Via X", 1.5, 2.5)
+    kept.toggle(home)
+    var again = openFavorites(path)
+    assert(again.places.Len() == 1 && again.has(home))
+    assert(col.At(again.places, 0).name == "Home")
+    again.toggle(home)
+    assert(!openFavorites(path).has(home))
+    fs.RemoveFile(path) else { panic("the file is still there") }
+}
+
+test "/maps/address" {
+    const spot = readGeoAddress("geo:45.46,9.19;u=35?q=Duomo+di+Milano(Duomo)")
+    assert(spot.query == "Duomo di Milano")
+    const at = spot.spot else { panic("no point") }
+    assert(at.latitude == 45.46 && at.longitude == 9.19)
+    const words = readGeoAddress("geo:0,0?q=farmacia%20centrale")
+    assert(words.spot.IsNone() && words.query == "farmacia centrale")
+}

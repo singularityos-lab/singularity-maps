@@ -1,0 +1,53 @@
+package main
+
+import sinty
+import sinty.services as services
+import sit
+import std.text
+
+fn planInterface() String { "dev.sinty.Collab.Map1" }
+
+fn planXml() String {
+    "<node><interface name=\"dev.sinty.Collab.Map1\"><method name=\"Receive\">" +
+    "<arg type=\"s\" name=\"title\" direction=\"in\"/><arg type=\"s\" name=\"payload\" direction=\"in\"/>" +
+    "<arg type=\"s\" name=\"from\" direction=\"in\"/></method><method name=\"Join\">" +
+    "<arg type=\"s\" name=\"session\" direction=\"in\"/><arg type=\"s\" name=\"title\" direction=\"in\"/>" +
+    "<arg type=\"s\" name=\"snapshot\" direction=\"in\"/><arg type=\"s\" name=\"role\" direction=\"in\"/>" +
+    "<arg type=\"s\" name=\"from\" direction=\"in\"/></method></interface></node>"
+}
+
+@threadlocal
+var planExport Option<own sinty.Export> = .None
+
+/// Receives places and plans other people share.
+fn exportPlans(bus sinty.Bus) void {
+    const made = bus.Export("/dev/sinty/maps/Collab", planXml(), planInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void {
+        if text.Equal(call.Method, "Receive") {
+            receivePlace(call, parameters.At(1).Text())
+            return
+        }
+        if text.Equal(call.Method, "Join") {
+            joinPlan(parameters.At(0).Text(), parameters.At(1).Text(), parameters.At(2).Text(), parameters.At(3).Text(), parameters.At(4).Text())
+            call.ReturnEmpty()
+            return
+        }
+        call.FailUnknownMethod()
+    }) else problem {
+        sit.Warning("", "Maps: cannot export the shared plans: " + problem)
+        return
+    }
+    var pending Option<own sinty.Export> = .Some($made)
+    planExport.Edit(fn(&held Option<own sinty.Export>) void capture(&pending) { held = replace pending with .None })
+}
+
+fn withdrawPlans() void { planExport.Edit(fn(&held Option<own sinty.Export>) void { held = .None }) }
+
+fn receivePlace(call sinty.Invocation, payload String) void {
+    const decoded = services.CollabDecode(payload) else {
+        call.Fail("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code13", "not a place")
+        return
+    }
+    discard mainWindow()
+    showPlace(placeFromJson($decoded), true)
+    call.ReturnEmpty()
+}

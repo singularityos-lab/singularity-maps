@@ -1,0 +1,1461 @@
+package main
+
+import keyfile
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.numeric as num
+import sinty.services as services
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.fs
+import std.text
+import texts
+
+/// The widgets of the window.
+struct mapsWindow {
+    window sinty.AppWindow
+    map sit.CustomWidget
+    overlay sit.Overlay
+    panel sit.Box
+    reveal sit.Revealer
+    search sinty.SearchBubble
+    attribution sit.Label
+    locating sit.Button
+    layers sit.Button
+    together sit.Button
+}
+
+/// What the window shows: the panel, the trip and the plan with other people.
+struct sheetState {
+    kind String
+    query String
+    message String
+    results col.Vec<place>
+    origin col.Vec<place>
+    destination col.Vec<place>
+    mode travelMode
+    route col.Vec<route>
+    routeResults Option<sit.Box>
+    plan col.Vec<planTogether>
+    pendingPlan col.Vec<planTogether>
+    viewOnly bool
+    applying bool
+    searchTurn u32
+    saveTimer u32
+    viewTimer u32
+}
+
+fn emptySheet() sheetState {
+    sheetState {
+        kind = "" query = "" message = "" results = col.NewVec<place>() origin = col.NewVec<place>() destination = col.NewVec<place>()
+        mode = .Car route = col.NewVec<route>() routeResults = .None plan = col.NewVec<planTogether>()
+        pendingPlan = col.NewVec<planTogether>() viewOnly = false applying = false searchTurn = 0 saveTimer = 0 viewTimer = 0
+    }
+}
+
+@threadlocal
+var sheet sheetState = emptySheet()
+
+fn panelKind() String { sheet.With(fn(held sheetState) String { text.Copy(held.kind) }) }
+
+fn setPanelKind(kind String) void { sheet.Edit(fn(&held sheetState) void capture(kind) { held.kind = text.Copy(kind) }) }
+
+fn tripOrigin() Option<place> { sheet.With(fn(held sheetState) Option<place> { firstOf(held.origin) }) }
+
+fn tripDestination() Option<place> { sheet.With(fn(held sheetState) Option<place> { firstOf(held.destination) }) }
+
+fn tripMode() travelMode { sheet.With(fn(held sheetState) travelMode { held.mode }) }
+
+fn setTripMode(mode travelMode) void { sheet.Edit(fn(&held sheetState) void capture(mode) { held.mode = mode }) }
+
+fn listOf(where Option<place>) col.Vec<place> {
+    var list = col.NewVec<place>()
+    match where {
+        Some(found): list.Push(found.Clone())
+        None: {}
+    }
+    list
+}
+
+fn setTripOrigin(where Option<place>) void {
+    const list = listOf(where)
+    sheet.Edit(fn(&held sheetState) void capture(list) { held.origin = col.CloneVec(list) })
+}
+
+fn setTripDestination(where Option<place>) void {
+    const list = listOf(where)
+    sheet.Edit(fn(&held sheetState) void capture(list) { held.destination = col.CloneVec(list) })
+}
+
+fn shownRoute() Option<route> {
+    sheet.With(fn(held sheetState) Option<route> {
+        if held.route.Len() == 0 return .None
+        .Some(col.At(held.route, 0))
+    })
+}
+
+fn keepRoute(found route) void {
+    sheet.Edit(fn(&held sheetState) void capture(found) {
+        held.route.Clear()
+        held.route.Push(found.Clone())
+    })
+}
+
+fn forgetRoute() void { sheet.Edit(fn(&held sheetState) void { held.route.Clear() }) }
+
+fn attachedPlan() Option<planTogether> {
+    sheet.With(fn(held sheetState) Option<planTogether> {
+        if held.plan.Len() == 0 return .None
+        .Some(col.At(held.plan, 0))
+    })
+}
+
+fn planAttached(id u64) bool {
+    const plan = attachedPlan() else { return false }
+    plan.id == id
+}
+
+fn statePath() String { gio.XdgUserConfigDir() + "/singularity/maps.ini" }
+
+/// The view kept when the map was closed.
+struct savedView {
+    layer String
+    known bool
+    latitude f64
+    longitude f64
+    zoom f64
+}
+
+fn readSavedView() savedView {
+    var kept = savedView { layer = "osm" known = false latitude = 45.4642 longitude = 9.19 zoom = 5.0 }
+    const file = keyfile.Open(statePath(), keyfile.NoFlags()) else { return kept }
+    match file.String("View", "layer") {
+        Ok(found): { kept.layer = $found }
+        Err(problem): { discard problem }
+    }
+    const latitude = file.Double("View", "lat") else { return kept }
+    const longitude = file.Double("View", "lon") else { return kept }
+    const zoom = file.Double("View", "zoom") else { return kept }
+    kept.known = true
+    kept.latitude = latitude
+    kept.longitude = longitude
+    kept.zoom = zoom
+    kept
+}
+
+fn putSetting(&file keyfile.KeyFile, key String, value String) void { file.SetString("View", key, value) else { return } }
+
+fn saveView() void {
+    if mapWidget().IsNone() return
+    const middle = mapCenter()
+    const opened = keyfile.Open(statePath(), keyfile.NoFlags()) else { keyfile.New() }
+    var file = opened
+    putSetting(&file, "lat", i18n.FormatGeneral(middle.latitude, 17))
+    putSetting(&file, "lon", i18n.FormatGeneral(middle.longitude, 17))
+    putSetting(&file, "zoom", i18n.FormatGeneral(mapZoom(), 17))
+    putSetting(&file, "layer", currentSourceId())
+    if !system.EnsureDirectory(gio.PathDirname(statePath())) return
+    fs.WriteTextAtomic(statePath(), file.Text(), 1048576) else { return }
+}
+
+/// Follows the map: the view is kept, and shown to the people planning together.
+fn mapMoved() void {
+    const waiting = sheet.With(fn(held sheetState) u32 { held.saveTimer })
+    if waiting != 0 { discard sit.RemoveSource(waiting) }
+    const saving = sit.AddTimeout(sit.PriorityDefault(), 1500, fn() bool {
+        sheet.Edit(fn(&held sheetState) void { held.saveTimer = 0 })
+        saveView()
+        false
+    })
+    sheet.Edit(fn(&held sheetState) void capture(saving) { held.saveTimer = saving })
+    scheduleSharedView()
+}
+
+fn scheduleSharedView() void {
+    if attachedPlan().IsNone() return
+    if sheet.With(fn(held sheetState) bool { held.viewTimer != 0 }) return
+    const telling = sit.AddTimeout(sit.PriorityDefault(), 250, fn() bool {
+        sheet.Edit(fn(&held sheetState) void { held.viewTimer = 0 })
+        sendSharedView()
+        false
+    })
+    sheet.Edit(fn(&held sheetState) void capture(telling) { held.viewTimer = telling })
+}
+
+fn sendSharedView() void {
+    const plan = attachedPlan() else { return }
+    const middle = mapCenter()
+    plan.showView(middle.latitude, middle.longitude, mapZoom())
+}
+
+fn endTimers() void {
+    const timers = sheet.With(fn(held sheetState) sheetTimers { sheetTimers { save = held.saveTimer show = held.viewTimer } })
+    if timers.save != 0 { discard sit.RemoveSource(timers.save) }
+    if timers.show != 0 { discard sit.RemoveSource(timers.show) }
+    sheet.Edit(fn(&held sheetState) void {
+        held.saveTimer = 0
+        held.viewTimer = 0
+    })
+}
+
+struct sheetTimers {
+    save u32
+    show u32
+}
+
+fn roundButton(icon String, tooltip String, class String) sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.AddCssClass(class)
+    button.SetTooltipText(tooltip)
+    button
+}
+
+fn newPanel(panel sit.Box) sit.Revealer {
+    panel.AddCssClass("maps-panel-body")
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetPropagateNaturalHeight(true)
+    scroll.SetMaxContentHeight(560)
+    scroll.AddCssClass("maps-panel-scroll")
+    scroll.SetChild(panel)
+    const card = sit.NewBox(.Vertical, 0)
+    card.AddCssClass("maps-panel")
+    card.SetOverflow(.Hidden)
+    card.Append(scroll)
+    const room = sit.NewBox(.Vertical, 0)
+    room.AddCssClass("maps-panel-room")
+    room.Append(card)
+    const reveal = sit.NewRevealer()
+    reveal.SetTransitionType(.Crossfade)
+    reveal.SetChild(room)
+    reveal.SetHalign(.Start)
+    reveal.SetValign(.Start)
+    reveal.SetMarginStart(4)
+    sinty.ApplyTitlebarInset(reveal)
+    reveal.SetSizeRequest(380, -1)
+    reveal
+}
+
+fn newZoomButtons() sit.Box {
+    const box = sit.NewBox(.Vertical, 8)
+    box.AddCssClass("maps-zoom")
+    box.SetHalign(.End)
+    box.SetValign(.End)
+    box.SetMarginEnd(14)
+    box.SetMarginBottom(40)
+    const larger = roundButton("zoom-in-symbolic", tr("Zoom In"), "singularity-hover-btn")
+    discard larger.OnClicked(fn() void { zoomMapIn() })
+    const smaller = roundButton("zoom-out-symbolic", tr("Zoom Out"), "singularity-hover-btn")
+    discard smaller.OnClicked(fn() void { zoomMapOut() })
+    box.Append(larger)
+    box.Append(smaller)
+    box
+}
+
+fn newMapsWindow(host sinty.AppHost) mapsWindow {
+    endTimers()
+    sheet.Edit(fn(&held sheetState) void { held = emptySheet() })
+    const window = host.NewWindow(tr("Maps"), 1180, 800)
+    const kept = readSavedView()
+    const map = newMapView(kept.layer)
+    map.SetHexpand(true)
+    map.SetVexpand(true)
+    placeCamera(cameraAt(kept.latitude, kept.longitude, limitedZoom(kept.zoom)))
+    const overlay = sit.NewOverlay()
+    overlay.SetChild(map)
+    overlay.AddCssClass("maps-overlay")
+    const panel = sit.NewBox(.Vertical, 10)
+    const reveal = newPanel(panel)
+    overlay.AddOverlay(reveal)
+    overlay.AddOverlay(newZoomButtons())
+    const attribution = sit.NewLabel("")
+    attribution.AddCssClass("maps-attribution")
+    attribution.SetHalign(.End)
+    attribution.SetValign(.End)
+    overlay.AddOverlay(attribution)
+    window.SetContent(overlay)
+
+    const search = window.AddBubbleSearch(tr("Search for a Place"), fn(typed String) void { discard typed })
+    const locating = window.AddBubbleIcon("find-location-symbolic", tr("Show My Location"), fn() void { locateMe() })
+    discard window.AddBubbleIcon("maps-directions-symbolic", tr("Directions"), fn() void { openRoute(.None, .None) })
+    discard window.AddBubbleIcon("starred-symbolic", tr("Favorite Places"), fn() void { showFavorites() })
+    const layers = window.AddBubbleIcon("maps-layers-symbolic", tr("Map Type"), fn() void { showLayers() })
+    const together = window.AddBubbleIcon("system-users-symbolic", tr("Plan Together"), fn() void { showTogetherMenu() })
+    const made = mapsWindow {
+        window = window map = map overlay = overlay panel = panel reveal = reveal search = search attribution = attribution
+        locating = locating layers = layers together = together
+    }
+    made.showAttribution()
+    discard search.Entry().OnActivate(fn() void capture(search) { runSearch(search.Text(), false) })
+    discard search.Entry().OnSearchChanged(fn() void capture(search) {
+        const typed = texts.Trim(search.Text())
+        if text.ByteLen(typed) >= 3 {
+            runSearch(typed, true)
+            return
+        }
+        if typed == "" { hidePanel() }
+    })
+    installWindowCommands(made)
+    discard window.Window.OnCloseRequest(fn() bool {
+        saveView()
+        false
+    })
+    discard window.Window.OnDestroy(fn() void { endTimers() })
+    addWindowKeys(made)
+    discard map.GrabFocus()
+    made
+}
+
+fn addWindowKeys(made mapsWindow) void {
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(key u32, code u32, state u32) bool capture(made) {
+        discard code
+        if (state & sit.ModifierTypeControlMask()) != 0 && key == 102 {
+            made.search.GrabFocusEntry()
+            return true
+        }
+        if key == sit.KeyEscape() && made.reveal.GetRevealChild() {
+            hidePanel()
+            return true
+        }
+        false
+    })
+    made.window.Window.AddController(keys)
+}
+
+fn osmLink(where place) String {
+    const latitude = reals.Fixed(where.latitude, 6)
+    const longitude = reals.Fixed(where.longitude, 6)
+    "https://www.openstreetmap.org/?mlat=" + latitude + "&mlon=" + longitude + "#map=17/" + latitude + "/" + longitude
+}
+
+fn copyText(value String) void {
+    const shown = currentMaps() else { return }
+    shown.window.Window.GetClipboard().SetText(value)
+}
+
+fn installWindowCommands(made mapsWindow) void {
+    const window = made.window
+    const search = made.search
+    window.AddCommand("close", fn() void capture(window) { window.Window.Close() })
+    window.AddCommand("find", fn() void capture(search) { search.GrabFocusEntry() })
+    window.AddCommand("copy-coordinates", fn() void {
+        match mapPin() {
+            Some(found): copyText(formatCoordinates(found.latitude, found.longitude))
+            None: {}
+        }
+    })
+    window.AddCommand("copy-link", fn() void {
+        match mapPin() {
+            Some(found): copyText(osmLink(found))
+            None: {}
+        }
+    })
+    window.AddCommand("zoom-in", fn() void { zoomMapIn() })
+    window.AddCommand("zoom-out", fn() void { zoomMapOut() })
+    window.AddChoiceCommand("layer", currentSourceId(), fn(id String) void { setLayer(id) })
+    window.AddCommand("locate", fn() void { locateMe() })
+    window.AddCommand("directions", fn() void { openRoute(.None, .None) })
+    window.AddCommand("favorites", fn() void { showFavorites() })
+    made.updatePlaceCommands()
+}
+
+methods mapsWindow {
+    fn updatePlaceCommands(self) void {
+        const pinned = mapPin().IsSome()
+        self.window.EnableCommand("copy-coordinates", pinned)
+        self.window.EnableCommand("copy-link", pinned)
+    }
+
+    fn showAttribution(self) void {
+        self.attribution.SetMarkup("<a href=\"https://www.openstreetmap.org/copyright\">" + gio.MarkupEscapeText(currentSource().attribution) + "</a>")
+    }
+}
+
+fn updatePlaceCommands() void {
+    const shown = currentMaps() else { return }
+    shown.updatePlaceCommands()
+}
+
+fn setLayer(id String) void {
+    var known = false
+    tileSources().Each(fn(index i32, source tileSource) void capture(id, &known) {
+        discard index
+        if text.Equal(source.id, id) { known = true }
+    })
+    if !known return
+    setMapSource(id)
+    const shown = currentMaps() else { return }
+    shown.window.SetChoice("layer", id)
+    shown.showAttribution()
+    saveView()
+}
+
+fn showTogetherMenu() void {
+    const shown = currentMaps() else { return }
+    const menu = shown.window.BubbleContextMenu(shown.together)
+    match attachedPlan() {
+        Some(plan): {
+            menu.AddItem(tr("Shared Plan"), "mark-location-symbolic", fn() void { showPlan() })
+            plan.session.People().Each(fn(index i32, name String) void capture(menu) {
+                discard index
+                const who = text.Copy(name)
+                menu.AddItem(i18n.Fill1(tr("Go to %s's View"), who), "avatar-default-symbolic", fn() void capture($who) {
+                    const peer = peerNamed(who) else { return }
+                    flyTo(peer.latitude, peer.longitude, reals.Larger(mapZoom(), 12.0))
+                })
+            })
+            if plan.hosting { menu.AddItem(tr("Invite More People…"), "system-users-symbolic", fn() void { inviteTogether() }) }
+            menu.AddItem(tr("Stop Planning Together"), "process-stop-symbolic", fn() void { stopTogether() })
+        }
+        None: {
+            menu.AddItem(tr("Plan Together…"), "system-users-symbolic", fn() void { startTogether(false) })
+            menu.AddItem(tr("Plan Together to View…"), "system-users-symbolic", fn() void { startTogether(true) })
+        }
+    }
+    menu.Popup()
+}
+
+fn startTogether(viewOnly bool) void {
+    const plan = newPlan(tr("Trip Plan"), true, false)
+    const from = tripOrigin()
+    const to = tripDestination()
+    if from.IsSome() || to.IsSome() { plan.setRoute(from, to, tripMode()) }
+    sheet.Edit(fn(&held sheetState) void capture(plan, viewOnly) {
+        held.pendingPlan.Clear()
+        held.pendingPlan.Push(plan.Clone())
+        held.viewOnly = viewOnly
+    })
+    inviteTogether()
+}
+
+/// The plan open now, or the one waiting for its first guest.
+fn planToInvite() Option<planTogether> {
+    const open = attachedPlan()
+    if open.IsSome() return open
+    sheet.With(fn(held sheetState) Option<planTogether> {
+        if held.pendingPlan.Len() == 0 return .None
+        .Some(col.At(held.pendingPlan, 0))
+    })
+}
+
+fn guestInvited(plan planTogether) void {
+    if attachedPlan().IsSome() return
+    sheet.Edit(fn(&held sheetState) void { held.pendingPlan.Clear() })
+    attachPlan(plan)
+}
+
+fn inviteTogether() void {
+    const shown = currentMaps() else { return }
+    const plan = planToInvite() else { return }
+    const anchor = shown.together
+    const linked = plan.Clone()
+    services.CollabPick(anchor, true, fn(person services.CollabPerson) void capture($plan) {
+        const viewOnly = sheet.With(fn(held sheetState) bool { held.viewOnly })
+        const shared = plan.Clone()
+        plan.session.ShareWith(person, viewOnly, fn(problem String) void capture($shared) {
+            if problem != "" {
+                sit.Warning("", "together: " + problem)
+                return
+            }
+            guestInvited(shared)
+        })
+    }, .Some(fn() void capture($linked, anchor) {
+        const viewOnly = sheet.With(fn(held sheetState) bool { held.viewOnly })
+        const shared = linked.Clone()
+        linked.session.CreateLink(viewOnly, fn(link String, problem String) void capture($shared, anchor) {
+            if problem != "" {
+                sit.Warning("", "together: " + problem)
+                return
+            }
+            services.CollabShowLink(anchor, link)
+            guestInvited(shared)
+        })
+    }))
+}
+
+fn attachPlan(plan planTogether) void {
+    sheet.Edit(fn(&held sheetState) void capture(plan) {
+        held.plan.Clear()
+        held.plan.Push(plan.Clone())
+    })
+    const shown = currentMaps() else { return }
+    shown.together.AddCssClass("accent")
+    sendSharedView()
+    if plan.hosting return
+    if plan.hasRoute() { followSharedRoute() } else { showPlan() }
+}
+
+/// Shows the places again after somebody changed the plan.
+fn planPlacesChanged(id u64) void {
+    if !planAttached(id) return
+    if panelKind() == "plan" {
+        showPlan()
+        return
+    }
+    if panelKind() != "place" return
+    match mapPin() {
+        Some(found): showPlace(found, false)
+        None: {}
+    }
+}
+
+fn dropPlan() void {
+    sheet.Edit(fn(&held sheetState) void { held.plan.Clear() })
+    redrawMap()
+    const shown = currentMaps() else { return }
+    shown.together.RemoveCssClass("accent")
+    if panelKind() == "plan" { hidePanel() }
+}
+
+fn stopTogether() void {
+    const plan = attachedPlan() else { return }
+    dropPlan()
+    plan.stop()
+}
+
+fn followSharedRoute() void {
+    const plan = attachedPlan() else { return }
+    const from = plan.routePlace("from")
+    const to = plan.routePlace("to")
+    if from.IsNone() && to.IsNone() return
+    sheet.Edit(fn(&held sheetState) void { held.applying = true })
+    setTripOrigin(from)
+    setTripDestination(to)
+    setTripMode(plan.routeMode())
+    buildRoutePanel()
+    computeRoute()
+    sheet.Edit(fn(&held sheetState) void { held.applying = false })
+}
+
+/// The row of a list of places: an icon, the name and a line under it.
+fn placeRow(icon String, where place, detail String) sit.ListBoxRow {
+    const inner = sit.NewBox(.Horizontal, 10)
+    inner.Append(sit.NewImageFromIconName(icon))
+    const words = sit.NewBox(.Vertical, 2)
+    const name = sit.NewLabel(where.name)
+    name.SetXalign(0.0)
+    name.AddCssClass("heading")
+    words.Append(name)
+    if detail != "" {
+        const under = sit.NewLabel(detail)
+        under.SetXalign(0.0)
+        under.SetEllipsize(.End)
+        under.AddCssClass("dim-label")
+        under.AddCssClass("caption")
+        words.Append(under)
+    }
+    inner.Append(words)
+    const row = sit.NewListBoxRow()
+    row.SetChild(inner)
+    row
+}
+
+fn newPlaceList(list col.Vec<place>) sit.ListBox {
+    const box = sit.NewListBox()
+    box.AddCssClass("maps-results")
+    box.SetSelectionMode(.None)
+    const kept = col.CloneVec(list)
+    discard box.OnRowActivated(fn(row sit.ListBoxRow) void capture($kept) {
+        const index = row.GetIndex()
+        if index >= 0 && index < kept.Len() { showPlace(col.At(kept, index), true) }
+    })
+    box
+}
+
+fn showPlan() void {
+    const plan = attachedPlan() else { return }
+    setPanelKind("plan")
+    clearPanel()
+    addToPanel(panelHeader(tr("Shared Plan")))
+    const planned = plan.places()
+    var list = col.NewVec<place>()
+    planned.Each(fn(index i32, entry plannedPlace) void capture(&list) {
+        discard index
+        list.Push(entry.place.Clone())
+    })
+    setMapMarkers(list)
+    if list.Len() == 0 {
+        addToPanel(statusLabel(if plan.readOnly { tr("Empty plan.") } else {
+            tr("Open a place and choose Add to Plan. Everyone planning with you sees it here.")
+        }))
+        redrawMap()
+        showPanel()
+        return
+    }
+    const box = newPlaceList(list)
+    planned.Each(fn(index i32, entry plannedPlace) void capture(box) {
+        discard index
+        const detail = if entry.by != "" { i18n.Fill1(tr("Added by %s"), entry.by) } else { text.Copy(entry.place.detail) }
+        box.Append(placeRow("mark-location-symbolic", entry.place, detail))
+    })
+    addToPanel(box)
+    redrawMap()
+    showPanel()
+}
+
+fn addToPanel(widget sit.Widget) void {
+    const shown = currentMaps() else { return }
+    shown.panel.Append(widget)
+}
+
+fn clearPanel() void {
+    sheet.Edit(fn(&held sheetState) void { held.routeResults = .None })
+    const shown = currentMaps() else { return }
+    sinty.ClearBox(shown.panel)
+}
+
+fn hidePanel() void {
+    setMapInset(0.0)
+    const shown = currentMaps() else { return }
+    shown.reveal.SetRevealChild(false)
+}
+
+fn showPanel() void {
+    const shown = currentMaps() else { return }
+    shown.reveal.SetRevealChild(true)
+    setMapInset(if shown.window.Window.GetWidth() > 800 { 400.0 } else { 0.0 })
+}
+
+fn panelHeader(title String) sit.Box {
+    const head = sit.NewBox(.Horizontal, 6)
+    const label = sit.NewLabel(title)
+    label.AddCssClass("maps-panel-title")
+    label.SetXalign(0.0)
+    label.SetHexpand(true)
+    label.SetEllipsize(.End)
+    head.Append(label)
+    const close = roundButton("window-close-symbolic", tr("Close"), "flat")
+    close.AddCssClass("circular")
+    discard close.OnClicked(fn() void {
+        hidePanel()
+        if shownRoute().IsNone() return
+        forgetRoute()
+        setMapPath(col.NewVec<f64>())
+        redrawMap()
+    })
+    head.Append(close)
+    head
+}
+
+fn statusLabel(value String) sit.Label {
+    const label = sit.NewLabel(value)
+    label.AddCssClass("dim-label")
+    label.SetWrap(true)
+    label.SetXalign(0.0)
+    label
+}
+
+fn panelStatus(icon String, title String, description String, command String, $chosen fn() void) sit.WidgetRef {
+    const page = sinty.NewStatusPage(icon, title, description)
+    const button = sit.NewButtonWithLabel(command)
+    button.SetHalign(.Center)
+    button.AddCssClass("pill")
+    button.AddCssClass("suggested-action")
+    discard button.OnClicked(fn() void capture($chosen) { chosen() })
+    page.SetChild(.Some(button.AsWidget()))
+    page.Root.AsWidget()
+}
+
+fn nextSearch() u32 {
+    sheet.Edit(fn(&held sheetState) u32 {
+        const next = held.searchTurn + 1
+        held.searchTurn = next
+        next
+    })
+}
+
+fn currentSearch() u32 { sheet.With(fn(held sheetState) u32 { held.searchTurn }) }
+
+fn spinner() sit.Spinner {
+    const turning = sit.NewSpinner()
+    turning.SetSpinning(true)
+    turning
+}
+
+fn runSearch(typed String, live bool) void {
+    const query = texts.Trim(typed)
+    if query == "" return
+    const turn = nextSearch()
+    if !live {
+        clearPanel()
+        addToPanel(panelHeader(tr("Results")))
+        addToPanel(spinner())
+        showPanel()
+        sheet.Edit(fn(&held sheetState) void capture(query) {
+            held.kind = "searching"
+            held.query = text.Copy(query)
+        })
+    }
+    const middle = mapCenter()
+    const asked = text.Copy(query)
+    searchPlaces(query, middle.latitude, middle.longitude, fn($result Result<col.Vec<place>, String>) void capture($asked, turn) {
+        if turn != currentSearch() || currentMaps().IsNone() {
+            discard result
+            return
+        }
+        match result {
+            Ok(found): showResults(found, true)
+            Err(problem): searchFailed(asked, problem)
+        }
+    })
+}
+
+fn searchFailed(query String, message String) void {
+    clearPanel()
+    addToPanel(panelHeader(tr("Results")))
+    const again = text.Copy(query)
+    addToPanel(panelStatus("network-error", tr("Search Not Available"), message, tr("Try Again"),
+        fn() void capture($again) { runSearch(again, false) }))
+    showPanel()
+    sheet.Edit(fn(&held sheetState) void capture(query, message) {
+        held.kind = "search-failed"
+        held.query = text.Copy(query)
+        held.message = text.Copy(message)
+    })
+}
+
+fn nonEmpty(first String, second String, separator String) String {
+    var parts = texts.NewList()
+    if texts.Trim(first) != "" { parts.Append(texts.Trim(first)) }
+    if texts.Trim(second) != "" { parts.Append(texts.Trim(second)) }
+    texts.Join(parts, separator)
+}
+
+fn resultRow(where place) sit.ListBoxRow {
+    const inner = sit.NewBox(.Horizontal, 10)
+    const icon = sit.NewImageFromIconName("mark-location-symbolic")
+    icon.SetValign(.Start)
+    icon.SetMarginTop(2)
+    inner.Append(icon)
+    const words = sit.NewBox(.Vertical, 2)
+    words.SetHexpand(true)
+    const name = sit.NewLabel(where.name)
+    name.SetXalign(0.0)
+    name.SetWrap(true)
+    name.AddCssClass("heading")
+    words.Append(name)
+    const detail = nonEmpty(where.category, where.detail, " · ")
+    if detail != "" {
+        const under = sit.NewLabel(detail)
+        under.SetXalign(0.0)
+        under.SetWrap(true)
+        under.AddCssClass("dim-label")
+        under.AddCssClass("caption")
+        words.Append(under)
+    }
+    inner.Append(words)
+    const row = sit.NewListBoxRow()
+    row.SetChild(inner)
+    row
+}
+
+fn showResults(list col.Vec<place>, fly bool) void {
+    sheet.Edit(fn(&held sheetState) void capture(list) {
+        held.kind = "results"
+        held.results = col.CloneVec(list)
+    })
+    clearPanel()
+    addToPanel(panelHeader(tr("Results")))
+    setMapMarkers(list)
+    if list.Len() == 0 {
+        addToPanel(panelStatus("system-search", tr("No Places Found"), tr("No places match your search."), tr("Clear Search"), fn() void {
+            match currentMaps() {
+                Some(shown): shown.search.Clear()
+                None: {}
+            }
+            hidePanel()
+        }))
+        showPanel()
+        redrawMap()
+        return
+    }
+    const box = newPlaceList(list)
+    list.Each(fn(index i32, where place) void capture(box) {
+        discard index
+        box.Append(resultRow(where))
+    })
+    addToPanel(box)
+    showPanel()
+    if fly { showAll(list) }
+    redrawMap()
+}
+
+/// Moves the map so that every place found is in sight.
+fn showAll(list col.Vec<place>) void {
+    if list.Len() == 1 {
+        focusPlace(col.At(list, 0))
+        return
+    }
+    var south = 90.0
+    var north = -90.0
+    var west = 180.0
+    var east = -180.0
+    list.Each(fn(index i32, where place) void capture(&south, &north, &west, &east) {
+        discard index
+        south = reals.Smaller(south, where.latitude)
+        north = reals.Larger(north, where.latitude)
+        west = reals.Smaller(west, where.longitude)
+        east = reals.Larger(east, where.longitude)
+    })
+    if north - south < 30.0 && east - west < 60.0 { fitMap(south, west, north, east) }
+}
+
+fn focusPlace(where place) void {
+    match where.extent {
+        Some(area): fitMap(area.south, area.west, area.north, area.east)
+        None: flyTo(where.latitude, where.longitude, reals.Larger(mapZoom(), 16.0))
+    }
+}
+
+fn markerSelected(where place) void { showPlace(where, false) }
+
+/// Drops a pin and asks what is there.
+fn pointSelected(latitude f64, longitude f64) void {
+    const dropped = newPlace(tr("Dropped Pin"), formatCoordinates(latitude, longitude), latitude, longitude)
+    const serial = dropped.serial
+    showPlace(dropped, false)
+    placeAt(latitude, longitude, whole(mapZoom()), fn($result Result<place, String>) void capture(serial, latitude, longitude) {
+        const found = result else { return }
+        if serialOf(mapPin()) != serial || currentMaps().IsNone() return
+        var named = found
+        named.latitude = latitude
+        named.longitude = longitude
+        showPlace(named, false)
+    })
+}
+
+fn placeButton(icon String, tooltip String) sit.Button {
+    const button = roundButton(icon, tooltip, "maps-round")
+    sinty.SetAccessibleLabel(button, tooltip)
+    button
+}
+
+fn placeActions(where place) sit.Box {
+    const box = sit.NewBox(.Horizontal, 8)
+    const directions = sit.NewButtonWithLabel(tr("Directions"))
+    directions.AddCssClass("suggested-action")
+    directions.AddCssClass("pill")
+    const target = where.Clone()
+    discard directions.OnClicked(fn() void capture($target) { openRoute(.None, .Some(target.Clone())) })
+    box.Append(directions)
+    const starred = isFavorite(where)
+    const star = roundButton(if starred { "starred-symbolic" } else { "non-starred-symbolic" },
+        if starred { tr("Remove from Favorites") } else { tr("Add to Favorites") }, "maps-round")
+    const kept = where.Clone()
+    discard star.OnClicked(fn() void capture($kept) {
+        toggleFavorite(kept)
+        showPlace(kept, false)
+    })
+    box.Append(star)
+    addPlanButton(box, where)
+    const link = osmLink(where)
+    const share = roundButton("send-to-symbolic", tr("Copy Link"), "maps-round")
+    const copied = text.Copy(link)
+    discard share.OnClicked(fn() void capture($copied) { copyText(copied) })
+    box.Append(share)
+    const photos = placeButton("image-x-generic-symbolic", tr("Photos Taken Here"))
+    const latitude = where.latitude
+    const longitude = where.longitude
+    discard photos.OnClicked(fn() void capture(latitude, longitude) {
+        sinty.ShareTargetsActivateAppAction("dev.sinty.photos", "show-place",
+            .Some(sinty.VariantTuple2(sinty.VariantDouble(latitude), sinty.VariantDouble(longitude))))
+    })
+    photos.SetVisible(sinty.HasApp("dev.sinty.photos"))
+    box.Append(photos)
+    const web = roundButton("web-browser-symbolic", tr("Open in OpenStreetMap"), "maps-round")
+    discard web.OnClicked(fn() void capture($link) {
+        match currentMaps() {
+            Some(shown): sinty.Launch(shown.window.Window, link)
+            None: {}
+        }
+    })
+    box.Append(web)
+    box
+}
+
+fn addPlanButton(box sit.Box, where place) void {
+    const plan = attachedPlan() else { return }
+    if plan.readOnly return
+    const planned = plan.hasPlace(where)
+    const button = placeButton(if planned { "list-remove-symbolic" } else { "list-add-symbolic" },
+        if planned { tr("Remove from Plan") } else { tr("Add to Plan") })
+    const kept = where.Clone()
+    discard button.OnClicked(fn() void capture($kept) {
+        const current = attachedPlan() else { return }
+        if current.hasPlace(kept) { current.removePlace(kept) } else { current.addPlace(kept, gio.GetRealName()) }
+        showPlace(kept, false)
+    })
+    box.Append(button)
+}
+
+fn showPlace(where place, fly bool) void {
+    setMapPin(.Some(where.Clone()))
+    updatePlaceCommands()
+    redrawMap()
+    if fly { focusPlace(where) }
+    setPanelKind("place")
+    clearPanel()
+    addToPanel(panelHeader(where.name))
+    if where.category != "" || where.detail != "" {
+        const under = statusLabel(nonEmpty(where.category, where.detail, "\n"))
+        under.SetSelectable(true)
+        addToPanel(under)
+    }
+    const line = sit.NewBox(.Horizontal, 6)
+    const shownCoordinates = formatCoordinates(where.latitude, where.longitude)
+    const label = sit.NewLabel(shownCoordinates)
+    label.AddCssClass("maps-coords")
+    label.SetSelectable(true)
+    label.SetHexpand(true)
+    label.SetXalign(0.0)
+    line.Append(label)
+    const copy = roundButton("edit-copy-symbolic", tr("Copy Coordinates"), "flat")
+    discard copy.OnClicked(fn() void capture($shownCoordinates) { copyText(shownCoordinates) })
+    line.Append(copy)
+    addToPanel(line)
+    match mapLocation() {
+        Some(here): {
+            const away = groundDistance(here.latitude, here.longitude, where.latitude, where.longitude)
+            addToPanel(statusLabel(i18n.Fill1(tr("%s away"), formatDistance(away))))
+        }
+        None: {}
+    }
+    addToPanel(placeActions(where))
+    showPanel()
+}
+
+fn setLocatingSensitive(sensitive bool) void {
+    const shown = currentMaps() else { return }
+    shown.locating.SetSensitive(sensitive)
+}
+
+fn zoomForAccuracy(accuracy f64) f64 {
+    if accuracy < 100.0 return 16.0
+    if accuracy < 1000.0 return 14.0
+    if accuracy < 10000.0 return 12.0
+    9.0
+}
+
+fn locateMe() void {
+    setLocatingSensitive(false)
+    locateDevice(fn($result Result<location, String>) void {
+        setLocatingSensitive(true)
+        match result {
+            Ok(here): {
+                setMapLocation(here)
+                flyTo(here.latitude, here.longitude, zoomForAccuracy(here.accuracy))
+            }
+            Err(problem): {
+                discard problem
+                locationFailed()
+            }
+        }
+    })
+}
+
+fn locationFailed() void {
+    clearPanel()
+    addToPanel(panelHeader(tr("Location")))
+    addToPanel(panelStatus("find-location", tr("Location Not Available"), tr("Turn on Location Services in Settings, or search for a place."),
+        tr("Try Again"), fn() void { locateMe() }))
+    showPanel()
+    setPanelKind("location")
+}
+
+fn showLayers() void {
+    const shown = currentMaps() else { return }
+    const menu = sinty.NewContextMenu(shown.overlay)
+    match shown.layers.ComputeBounds(shown.overlay) {
+        Some(bounds): menu.Popover.SetPointingTo(.Some(sit.Rectangle {
+            X = whole(bounds.X) Y = whole(bounds.Y) Width = whole(bounds.Width) Height = whole(bounds.Height)
+        }))
+        None: {}
+    }
+    menu.Popover.SetPosition(.Bottom)
+    const current = currentSourceId()
+    tileSources().Each(fn(index i32, source tileSource) void capture(menu, current) {
+        discard index
+        const id = text.Copy(source.id)
+        menu.AddItem(source.name, if text.Equal(source.id, current) { "object-select-symbolic" } else { "" },
+            fn() void capture($id) { setLayer(id) })
+    })
+    menu.Popup()
+}
+
+fn showFavorites() void {
+    setPanelKind("favorites")
+    clearPanel()
+    const list = favoritePlaces()
+    if list.Len() == 0 {
+        addToPanel(panelHeader(""))
+        const welcome = sinty.NewWelcomePage("", tr("Favorite Places"), tr("No starred places"))
+        welcome.SetSection(true)
+        welcome.SetEmbedded(true)
+        welcome.AddAction("system-search", tr("Search for a Place"), tr("Find a town, an address or a shop"), fn() void {
+            match currentMaps() {
+                Some(shown): shown.search.GrabFocusEntry()
+                None: {}
+            }
+        })
+        welcome.AddAction("find-location", tr("Show My Location"), tr("Center the map where you are"), fn() void { locateMe() })
+        addToPanel(welcome.Root)
+        showPanel()
+        return
+    }
+    addToPanel(panelHeader(tr("Favorite Places")))
+    setMapMarkers(list)
+    const box = newPlaceList(list)
+    list.Each(fn(index i32, where place) void capture(box) {
+        discard index
+        box.Append(placeRow("starred-symbolic", where, where.detail))
+    })
+    addToPanel(box)
+    redrawMap()
+    showPanel()
+}
+
+fn placeEntry(placeholder String, value Option<place>, from bool) sit.Entry {
+    const entry = sit.NewEntry()
+    entry.SetPlaceholderText(placeholder)
+    match value {
+        Some(found): entry.SetText(found.name)
+        None: {}
+    }
+    entry.SetHexpand(true)
+    discard entry.OnActivate(fn() void capture(entry, from) { pickPlace(entry, from) })
+    entry
+}
+
+/// The part of an address that tells places with the same name apart.
+fn townOf(detail String) String {
+    if detail == "" return ""
+    const parts = texts.Split(detail, 44)
+    if parts.Len() > 2 return texts.Trim(parts.At(parts.Len() - 3))
+    texts.Trim(parts.At(0))
+}
+
+fn pickPlace(entry sit.Entry, from bool) void {
+    const query = texts.Trim(entry.GetText())
+    if query == "" return
+    const middle = mapCenter()
+    searchPlaces(query, middle.latitude, middle.longitude, fn($result Result<col.Vec<place>, String>) void capture(entry, from) {
+        const found = result else { return }
+        if found.Len() == 0 || !entry.IsAlive() return
+        const menu = sinty.NewContextMenu(entry)
+        menu.Popover.SetPosition(.Bottom)
+        found.Each(fn(index i32, where place) void capture(menu, entry, from) {
+            if index >= 8 return
+            const town = townOf(where.detail)
+            const label = if town != "" && !text.Equal(town, where.name) { where.name + " · " + town } else { text.Copy(where.name) }
+            const chosen = where.Clone()
+            menu.AddItem(label, "mark-location-symbolic", fn() void capture($chosen, entry, from) {
+                if from { setTripOrigin(.Some(chosen.Clone())) } else { setTripDestination(.Some(chosen.Clone())) }
+                if entry.IsAlive() { entry.SetText(chosen.name) }
+                computeRoute()
+            })
+        })
+        menu.Popup()
+    })
+}
+
+fn openRoute(from Option<place>, to Option<place>) void {
+    if to.IsSome() { setTripDestination(to) }
+    if from.IsSome() { setTripOrigin(from) }
+    if tripOrigin().IsNone() {
+        match mapLocation() {
+            Some(here): setTripOrigin(.Some(newPlace(tr("My Location"), "", here.latitude, here.longitude)))
+            None: {}
+        }
+    }
+    buildRoutePanel()
+    computeRoute()
+}
+
+fn modeIcon(mode travelMode) String {
+    match mode {
+        Car: "maps-car-symbolic"
+        Bike: "maps-bike-symbolic"
+        Foot: "maps-walk-symbolic"
+    }
+}
+
+fn modeButtons() sit.Box {
+    const box = sit.NewBox(.Horizontal, 4)
+    box.AddCssClass("maps-modes")
+    const current = tripMode().index()
+    var first Option<sit.ToggleButton> = .None
+    var index = 0
+    while index < 3 {
+        const mode = travelModeAt(index)
+        const button = sit.NewToggleButton()
+        const inner = sit.NewBox(.Horizontal, 6)
+        inner.Append(sit.NewImageFromIconName(modeIcon(mode)))
+        inner.Append(sit.NewLabel(mode.label()))
+        button.SetChild(inner)
+        button.AddCssClass("maps-mode")
+        match first {
+            Some(leader): button.SetGroup(leader)
+            None: { first = .Some(button) }
+        }
+        button.SetActive(index == current)
+        discard button.OnToggled(fn() void capture(button, mode) {
+            if !button.GetActive() return
+            setTripMode(mode)
+            computeRoute()
+        })
+        box.Append(button)
+        index += 1
+    }
+    box
+}
+
+fn buildRoutePanel() void {
+    setPanelKind("route")
+    clearPanel()
+    addToPanel(panelHeader(tr("Directions")))
+    addToPanel(modeButtons())
+    const fields = sit.NewBox(.Horizontal, 6)
+    const column = sit.NewBox(.Vertical, 6)
+    column.SetHexpand(true)
+    column.Append(placeEntry(tr("From"), tripOrigin(), true))
+    column.Append(placeEntry(tr("To"), tripDestination(), false))
+    fields.Append(column)
+    const swap = roundButton("maps-swap-symbolic", tr("Swap"), "flat")
+    swap.SetValign(.Center)
+    discard swap.OnClicked(fn() void {
+        const from = tripOrigin()
+        setTripOrigin(tripDestination())
+        setTripDestination(from)
+        buildRoutePanel()
+        computeRoute()
+    })
+    fields.Append(swap)
+    addToPanel(fields)
+    const found = sit.NewBox(.Vertical, 6)
+    addToPanel(found)
+    sheet.Edit(fn(&held sheetState) void capture(found) { held.routeResults = .Some(found) })
+    showPanel()
+}
+
+fn routeBox() Option<sit.Box> { sheet.With(fn(held sheetState) Option<sit.Box> { held.routeResults }) }
+
+fn computeRoute() void {
+    const box = routeBox() else { return }
+    const from = tripOrigin()
+    const to = tripDestination()
+    const mode = tripMode()
+    match attachedPlan() {
+        Some(plan): {
+            const applying = sheet.With(fn(held sheetState) bool { held.applying })
+            if !applying && !plan.readOnly { plan.setRoute(from, to, mode) }
+        }
+        None: {}
+    }
+    sinty.ClearBox(box)
+    const start = from else {
+        box.Append(statusLabel(tr("Set start and destination, or right-click the map.")))
+        return
+    }
+    const goal = to else {
+        box.Append(statusLabel(tr("Set start and destination, or right-click the map.")))
+        return
+    }
+    box.Append(spinner())
+    const target = goal.Clone()
+    const leaving = start.serial
+    findRoute(start, goal, mode, fn($result Result<route, String>) void capture($target, leaving) {
+        if serialOf(tripOrigin()) != leaving || serialOf(tripDestination()) != target.serial {
+            discard result
+            return
+        }
+        match result {
+            Ok(found): showRoute(found, target, true)
+            Err(problem): {
+                setMapPath(col.NewVec<f64>())
+                match routeBox() {
+                    Some(shown): {
+                        sinty.ClearBox(shown)
+                        shown.Append(statusLabel(problem))
+                    }
+                    None: {}
+                }
+            }
+        }
+        redrawMap()
+    })
+}
+
+fn stepRow(step routeStep) sit.Box {
+    const row = sit.NewBox(.Horizontal, 10)
+    row.SetMarginTop(6)
+    row.SetMarginBottom(6)
+    const icon = sit.NewImageFromIconName(step.icon)
+    icon.SetValign(.Start)
+    row.Append(icon)
+    const label = sit.NewLabel(step.text)
+    label.SetWrap(true)
+    label.SetXalign(0.0)
+    label.SetHexpand(true)
+    row.Append(label)
+    if step.distance > 0.0 {
+        const far = sit.NewLabel(formatDistance(step.distance))
+        far.AddCssClass("dim-label")
+        far.AddCssClass("caption")
+        far.SetValign(.Start)
+        row.Append(far)
+    }
+    row
+}
+
+fn showRoute(found route, to place, fly bool) void {
+    keepRoute(found)
+    setMapPath(found.points)
+    setMapPin(.Some(to.Clone()))
+    updatePlaceCommands()
+    setMapMarkers(col.NewVec<place>())
+    if fly { fitMap(found.south, found.west, found.north, found.east) }
+    const box = routeBox() else { return }
+    sinty.ClearBox(box)
+    const summary = sit.NewLabel(formatDuration(found.duration) + " · " + formatDistance(found.distance))
+    summary.AddCssClass("maps-route-summary")
+    summary.SetXalign(0.0)
+    box.Append(summary)
+    const list = sit.NewListBox()
+    list.AddCssClass("maps-steps")
+    list.SetSelectionMode(.None)
+    found.steps.Each(fn(index i32, step routeStep) void capture(list) {
+        discard index
+        list.Append(stepRow(step))
+    })
+    box.Append(list)
+    const credit = sit.NewLabel(tr("Routes by OSRM with OpenStreetMap data"))
+    credit.AddCssClass("dim-label")
+    credit.AddCssClass("caption")
+    box.Append(credit)
+}
+
+/// Shows a given trip and asks for its route.
+fn showDirections(from place, to place, mode travelMode) void {
+    setTripOrigin(.Some(from.Clone()))
+    setTripDestination(.Some(to.Clone()))
+    setTripMode(mode)
+    buildRoutePanel()
+    computeRoute()
+}
+
+fn placesVariant(list col.Vec<place>) sinty.Variant {
+    var made = sinty.NewVariantBuilder("a" + placeType())
+    list.Each(fn(index i32, where place) void capture(&made) {
+        discard index
+        made.Add(where.toVariant())
+    })
+    made.End()
+}
+
+fn placesFrom(data sinty.Variant, key String) col.Vec<place> {
+    var list = col.NewVec<place>()
+    const found = data.Lookup(key) else { return list }
+    if !found.Is("a" + placeType()) return list
+    var index = 0
+    while index < found.Len() {
+        list.Push(placeFromVariant(found.At(index)))
+        index += 1
+    }
+    list
+}
+
+fn placeFrom(data sinty.Variant, key String) Option<place> {
+    const found = data.Lookup(key) else { return .None }
+    if !found.Is(placeType()) return .None
+    .Some(placeFromVariant(found))
+}
+
+/// The value written for a number that is not known.
+fn unknownReal() f64 {
+    const nothing = 0.0
+    nothing / nothing
+}
+
+fn threeReals(first f64, second f64, third f64) sinty.Variant {
+    sinty.VariantTuple3(sinty.VariantDouble(first), sinty.VariantDouble(second), sinty.VariantDouble(third))
+}
+
+fn addPlaceEntry(&made sinty.VariantBuilder, key String, where Option<place>) void {
+    match where {
+        Some(found): made.AddEntry(key, found.toVariant())
+        None: {}
+    }
+}
+
+fn saveMigration() sinty.Variant {
+    const camera = mapCamera()
+    const here = mapLocation()
+    var made = sinty.NewVariantBuilder("a{sv}")
+    made.AddEntry("layer", sinty.VariantText(currentSourceId()))
+    made.AddEntry("view", threeReals(camera.x, camera.y, camera.zoom))
+    match here {
+        Some(found): made.AddEntry("located", threeReals(found.latitude, found.longitude, found.accuracy))
+        None: made.AddEntry("located", threeReals(unknownReal(), unknownReal(), 0.0))
+    }
+    const shown = sheet.With(fn(held sheetState) sinty.Variant {
+        sinty.VariantTuple3(sinty.VariantText(held.kind), sinty.VariantText(held.query), sinty.VariantText(held.message))
+    })
+    made.AddEntry("panel", shown)
+    const results = sheet.With(fn(held sheetState) col.Vec<place> { col.CloneVec(held.results) })
+    made.AddEntry("results", placesVariant(results))
+    made.AddEntry("markers", placesVariant(mapMarkers()))
+    made.AddEntry("mode", sinty.VariantInt32(tripMode().index()))
+    addPlaceEntry(&made, "pin", mapPin())
+    addPlaceEntry(&made, "origin", tripOrigin())
+    addPlaceEntry(&made, "destination", tripDestination())
+    match shownRoute() {
+        Some(found): made.AddEntry("route", found.toVariant())
+        None: {}
+    }
+    const path = mapPath()
+    if path.Len() > 0 { made.AddEntry("path", realsVariant(path)) }
+    made.End()
+}
+
+fn restorePanel(kind String, query String, message String, pin Option<place>) void {
+    if kind == "results" {
+        const results = sheet.With(fn(held sheetState) col.Vec<place> { col.CloneVec(held.results) })
+        showResults(results, false)
+        return
+    }
+    if kind == "place" {
+        match pin {
+            Some(found): showPlace(found, false)
+            None: {}
+        }
+        return
+    }
+    if kind == "favorites" {
+        showFavorites()
+        return
+    }
+    if kind == "route" {
+        buildRoutePanel()
+        const found = shownRoute() else {
+            computeRoute()
+            return
+        }
+        const to = tripDestination() else {
+            computeRoute()
+            return
+        }
+        showRoute(found, to, false)
+        return
+    }
+    if kind == "location" {
+        locationFailed()
+        return
+    }
+    if kind == "search-failed" {
+        searchFailed(query, message)
+        return
+    }
+    if kind == "searching" { runSearch(query, false) }
+}
+
+fn restoreMigration(data sinty.Variant) void {
+    const layer = data.LookupText("layer", "")
+    if layer != "" && !text.Equal(layer, currentSourceId()) { setLayer(layer) }
+    match data.Lookup("located") {
+        Some(found): {
+            const latitude = found.At(0).Double()
+            if found.Is("(ddd)") && !num.IsNaN(latitude) {
+                setMapLocation(location { latitude = latitude longitude = found.At(1).Double() accuracy = found.At(2).Double() })
+            }
+        }
+        None: {}
+    }
+    match data.Lookup("mode") {
+        Some(found): setTripMode(travelModeAt(found.Int32()))
+        None: {}
+    }
+    setTripOrigin(placeFrom(data, "origin"))
+    setTripDestination(placeFrom(data, "destination"))
+    forgetRoute()
+    match data.Lookup("route") {
+        Some(found): { if found.Is(routeType()) { keepRoute(routeFromVariant(found)) } }
+        None: {}
+    }
+    const results = placesFrom(data, "results")
+    sheet.Edit(fn(&held sheetState) void capture(results) { held.results = col.CloneVec(results) })
+    match data.Lookup("panel") {
+        Some(found): { if found.Is("(sss)") { restorePanel(found.At(0).Text(), found.At(1).Text(), found.At(2).Text(), placeFrom(data, "pin")) } }
+        None: {}
+    }
+    setMapPin(placeFrom(data, "pin"))
+    setMapMarkers(placesFrom(data, "markers"))
+    match data.Lookup("path") {
+        Some(found): setMapPath(realsFromVariant(found))
+        None: setMapPath(col.NewVec<f64>())
+    }
+    updatePlaceCommands()
+    match data.Lookup("view") {
+        Some(found): {
+            if found.Is("(ddd)") {
+                moveCamera(camera { zoom = limitedZoom(found.At(2).Double()) x = found.At(0).Double() y = found.At(1).Double() })
+            }
+        }
+        None: {}
+    }
+    redrawMap()
+}
+
+/// The parts of a geo address.
+struct geoAddress {
+    query String
+    spot Option<point>
+}
+
+fn unescaped(value String) String {
+    const plain = gio.UriUnescape(texts.Replace(value, "+", " "), "", false) else { return "" }
+    plain
+}
+
+fn readGeoAddress(address String) geoAddress {
+    var rest = texts.Slice(address, 4, text.ByteLen(address))
+    var query = ""
+    const asked = texts.Cut(rest, "?q=")
+    if asked.Found {
+        query = texts.Cut(unescaped(asked.After), "&").Before
+        rest = text.Copy(asked.Before)
+    }
+    rest = texts.Cut(rest, ";").Before
+    const read = parseCoordinates(rest)
+    var spot Option<point> = .None
+    match read {
+        Some(found): { if found.latitude != 0.0 || found.longitude != 0.0 { spot = .Some(found) } }
+        None: {}
+    }
+    if spot.IsSome() {
+        const named = texts.Cut(query, "(")
+        if named.Found && named.Before != "" { query = texts.Trim(named.Before) }
+    }
+    geoAddress { query = query spot = spot }
+}
+
+/// Shows what a geo address names: a point, or the places found for its words.
+fn openAddress(address String) void {
+    const read = readGeoAddress(address)
+    if read.query != "" {
+        match currentMaps() {
+            Some(shown): shown.search.SetText(read.query)
+            None: {}
+        }
+    }
+    match read.spot {
+        Some(found): {
+            const name = if read.query != "" { text.Copy(read.query) } else { tr("Shared Location") }
+            showPlace(newPlace(name, formatCoordinates(found.latitude, found.longitude), found.latitude, found.longitude), true)
+        }
+        None: { if read.query != "" { runSearch(read.query, false) } }
+    }
+}

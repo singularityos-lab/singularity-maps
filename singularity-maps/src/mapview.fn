@@ -1,0 +1,1058 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sinty.numeric as num
+import sinty.system as system
+import sit
+import sit.gio as gio
+import std.bytes
+import std.text
+import texts
+
+/// A service that draws the map.
+struct tileSource implements col.Cloner<tileSource> {
+    id String
+    name String
+    url String
+    attribution String
+    maximum f64
+
+    fn Clone(self) tileSource {
+        tileSource {
+            id = text.Copy(self.id) name = text.Copy(self.name) url = text.Copy(self.url)
+            attribution = text.Copy(self.attribution) maximum = self.maximum
+        }
+    }
+}
+
+fn tileSources() col.Vec<tileSource> {
+    var list = col.NewVec<tileSource>()
+    list.Push(tileSource {
+        id = "osm" name = tr("Map") url = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        attribution = "© OpenStreetMap contributors" maximum = 19.0
+    })
+    list.Push(tileSource {
+        id = "topo" name = tr("Terrain") url = "https://tile.opentopomap.org/{z}/{x}/{y}.png"
+        attribution = "© OpenStreetMap contributors, SRTM · © OpenTopoMap (CC-BY-SA)" maximum = 17.0
+    })
+    list.Push(tileSource {
+        id = "cycle" name = tr("Transport") url = "https://tile.memomaps.de/tilegen/{z}/{x}/{y}.png"
+        attribution = "© OpenStreetMap contributors · © MeMoMaps" maximum = 18.0
+    })
+    list
+}
+
+/// Gives the source with an identifier, or the first one.
+fn tileSourceNamed(id String) tileSource {
+    const list = tileSources()
+    var found = 0
+    list.Each(fn(index i32, source tileSource) void capture(id, &found) { if text.Equal(source.id, id) { found = index } })
+    col.At(list, found)
+}
+
+struct keptTile {
+    texture sit.Texture
+    used u64
+}
+
+/// The tiles in memory, those asked for and those that failed.
+struct tileCache {
+    source String
+    memory col.Map<keptTile>
+    turn u64
+    pending col.Map<bool>
+    failed col.Map<bool>
+    queue col.Vec<String>
+    active i32
+}
+
+fn emptyCache(source String) tileCache {
+    tileCache {
+        source = text.Copy(source) memory = col.NewMap<keptTile>() turn = 0 pending = col.NewMap<bool>() failed = col.NewMap<bool>()
+        queue = col.NewVec<String>() active = 0
+    }
+}
+
+@threadlocal
+var tiles tileCache = emptyCache("osm")
+
+fn currentSource() tileSource { tileSourceNamed(currentSourceId()) }
+
+fn currentSourceId() String { tiles.With(fn(held tileCache) String { text.Copy(held.source) }) }
+
+fn useTileSource(id String) void {
+    tiles.Edit(fn(&held tileCache) void capture(id) {
+        held.source = text.Copy(id)
+        held.memory.Clear()
+        held.queue.Clear()
+        held.failed.Clear()
+        held.pending.Clear()
+    })
+}
+
+fn tileKey(source String, zoom i32, x i32, y i32) String { source + "/" + number(zoom) + "/" + number(x) + "/" + number(y) }
+
+fn tileInMemory(key String) Option<sit.Texture> {
+    tiles.Edit(fn(&held tileCache) Option<sit.Texture> capture(key) {
+        held.turn += 1
+        const turn = held.turn
+        var found Option<sit.Texture> = .None
+        discard held.memory.Edit(key, fn(&tile keptTile) void capture(&found, turn) {
+            tile.used = turn
+            found = .Some(tile.texture)
+        })
+        found
+    })
+}
+
+/// Gives a tile when it is ready, else asks for it.
+fn wantTile(key String) Option<sit.Texture> {
+    const ready = tileInMemory(key)
+    if ready.IsSome() return ready
+    const asked = tiles.Edit(fn(&held tileCache) bool capture(key) {
+        if held.pending.Has(key) || held.failed.Has(key) return false
+        held.pending.Set(key, true)
+        held.queue.Push(text.Copy(key))
+        true
+    })
+    if asked { pumpTiles() }
+    .None
+}
+
+/// Forgets the tiles still waiting to be read; the next drawing asks for those it needs.
+fn resetTileQueue() void {
+    tiles.Edit(fn(&held tileCache) void {
+        while held.queue.Len() > 0 {
+            const waiting = held.queue.Pop() else { break }
+            discard held.pending.Remove(waiting)
+        }
+    })
+}
+
+fn rememberTile(key String, texture sit.Texture) void {
+    tiles.Edit(fn(&held tileCache) void capture(key, texture) {
+        held.turn += 1
+        held.memory.Set(key, keptTile { texture = texture used = held.turn })
+        while held.memory.Len() > 600 {
+            var oldest = ""
+            var least u64 = 18446744073709551615
+            held.memory.Each(fn(name String, tile keptTile) void capture(&oldest, &least) {
+                if tile.used < least {
+                    least = tile.used
+                    oldest = text.Copy(name)
+                }
+            })
+            discard held.memory.Remove(oldest)
+        }
+    })
+}
+
+fn pumpTiles() void {
+    while true {
+        const next = tiles.Edit(fn(&held tileCache) Option<String> {
+            if held.active >= 6 || held.queue.Len() == 0 return .None
+            const taken = held.queue.Pop()
+            held.active += 1
+            taken
+        }) else { return }
+        fetchTile(next)
+    }
+}
+
+fn tileDone(key String) void {
+    tiles.Edit(fn(&held tileCache) void capture(key) {
+        discard held.pending.Remove(key)
+        held.active -= 1
+    })
+    pumpTiles()
+}
+
+fn tilePath(key String) String { gio.XdgUserCacheDir() + "/singularity-maps/tiles/" + key + ".png" }
+
+/// A tile read from the disk and its age in seconds.
+struct storedTile {
+    data Option<own bytes.Bytes>
+    age i64
+}
+
+fn readStoredTile(path String) storedTile {
+    const found = gio.ReadBytesFile(path, 16777216) else { return storedTile { data = .None age = 0 } }
+    const details = gio.Stat(path) else { return storedTile { data = .Some($found) age = 9223372036854775807 } }
+    storedTile { data = .Some($found) age = gio.GetRealTime() / 1000000 - details.Mtime }
+}
+
+fn fetchTile(key String) void {
+    const path = tilePath(key)
+    const wanted = text.Copy(key)
+    discard sinty.RunWithResult<storedTile>(fn() storedTile capture($path) { readStoredTile(path) },
+        fn(stored storedTile) void capture($wanted) {
+            const shown = match stored.data {
+                Some(found): showTile(wanted, found)
+                None: false
+            }
+            if shown && stored.age < 604800 {
+                tileDone(wanted)
+                return
+            }
+            downloadTile(wanted)
+        })
+}
+
+fn showTile(key String, data bytes.Bytes) bool {
+    const texture = sit.NewTextureFromBytes(data) else { return false }
+    if !belongsToSource(key) return true
+    rememberTile(key, texture)
+    redrawMap()
+    true
+}
+
+fn belongsToSource(key String) bool { text.StartsWith(key, currentSourceId() + "/") }
+
+fn downloadTile(key String) void {
+    const parts = texts.Split(key, 47)
+    var url = tileSourceNamed(parts.At(0)).url
+    url = texts.Replace(url, "{z}", parts.At(1))
+    url = texts.Replace(url, "{x}", parts.At(2))
+    url = texts.Replace(url, "{y}", parts.At(3))
+    var request = sinty.NewHttpCall("GET", url)
+    request.TimeoutSeconds = 20
+    request.SetHeader("User-Agent", userAgent())
+    const wanted = text.Copy(key)
+    sinty.SendHttp($request, fn(result Result<sinty.HttpAnswer, String>) void capture($wanted) {
+        match result {
+            Ok(answer): keepDownloaded(wanted, answer)
+            Err(problem): sit.Debug("", "Maps: " + problem)
+        }
+        tileDone(wanted)
+    })
+}
+
+fn keepDownloaded(key String, answer sinty.HttpAnswer) void {
+    if answer.Status != 200 {
+        tiles.Edit(fn(&held tileCache) void capture(key) { held.failed.Set(key, true) })
+        return
+    }
+    if !showTile(key, answer.Data) return
+    const path = tilePath(key)
+    if !system.EnsureDirectory(gio.PathDirname(path)) return
+    gio.FileSetContents(path, answer.Data) else { return }
+}
+
+/// The part of the world in sight: the zoom and the middle, in pixels of that zoom.
+struct camera {
+    zoom f64
+    x f64
+    y f64
+}
+
+/// A pointer drag, with the speed used when it is let go.
+struct dragging {
+    x f64
+    y f64
+    speedX f64
+    speedY f64
+    moment i64
+    lastX f64
+    lastY f64
+}
+
+/// A movement of the map under way: a flight to a point, or a zoom around a pixel.
+struct movement {
+    begun i64
+    zoom f64
+    latitude f64
+    longitude f64
+    targetZoom f64
+    targetLatitude f64
+    targetLongitude f64
+    pixelX f64
+    pixelY f64
+}
+
+struct mapState {
+    widget Option<sit.CustomWidget>
+    sight camera
+    pin col.Vec<place>
+    path col.Vec<f64>
+    markers col.Vec<place>
+    located bool
+    location location
+    drag dragging
+    pointerX f64
+    pointerY f64
+    pinchZoom f64
+    kinetic u32
+    glide i64
+    flight u32
+    moving movement
+    leftInset f64
+    sharing bool
+}
+
+fn restingDrag() dragging {
+    dragging { x = 0.0 y = 0.0 speedX = 0.0 speedY = 0.0 moment = 0 lastX = 0.0 lastY = 0.0 }
+}
+
+fn noMovement() movement {
+    movement {
+        begun = -1 zoom = 0.0 latitude = 0.0 longitude = 0.0 targetZoom = 0.0 targetLatitude = 0.0 targetLongitude = 0.0
+        pixelX = 0.0 pixelY = 0.0
+    }
+}
+
+fn emptyMap() mapState {
+    mapState {
+        widget = .None sight = camera { zoom = 3.0 x = 0.0 y = 0.0 } pin = col.NewVec<place>() path = col.NewVec<f64>()
+        markers = col.NewVec<place>() located = false location = location { latitude = 0.0 longitude = 0.0 accuracy = 0.0 }
+        drag = restingDrag() pointerX = 0.0 pointerY = 0.0 pinchZoom = 0.0 kinetic = 0 glide = 0 flight = 0 moving = noMovement()
+        leftInset = 0.0 sharing = false
+    }
+}
+
+@threadlocal
+var chart mapState = emptyMap()
+
+fn mapWidget() Option<sit.CustomWidget> { chart.With(fn(held mapState) Option<sit.CustomWidget> { held.widget }) }
+
+fn redrawMap() void {
+    const widget = mapWidget() else { return }
+    if widget.IsAlive() { widget.QueueDraw() }
+}
+
+fn mapWidth() f64 {
+    const widget = mapWidget() else { return 0.0 }
+    num.Real(widget.GetWidth())
+}
+
+fn mapHeight() f64 {
+    const widget = mapWidget() else { return 0.0 }
+    num.Real(widget.GetHeight())
+}
+
+fn mapCamera() camera { chart.With(fn(held mapState) camera { held.sight }) }
+
+fn mapZoom() f64 { mapCamera().zoom }
+
+fn placeCamera(sight camera) void { chart.Edit(fn(&held mapState) void capture(sight) { held.sight = sight }) }
+
+/// Moves the view and tells the window.
+fn moveCamera(sight camera) void {
+    placeCamera(sight)
+    redrawMap()
+    mapMoved()
+}
+
+fn firstOf(list col.Vec<place>) Option<place> {
+    if list.Len() == 0 return .None
+    .Some(col.At(list, 0))
+}
+
+fn mapPin() Option<place> { chart.With(fn(held mapState) Option<place> { firstOf(held.pin) }) }
+
+fn setMapPin(where Option<place>) void {
+    const kept = copyPlace(where)
+    chart.Edit(fn(&held mapState) void capture($kept) {
+        held.pin.Clear()
+        match kept {
+            Some(found): held.pin.Push(found.Clone())
+            None: {}
+        }
+    })
+}
+
+fn mapMarkers() col.Vec<place> { chart.With(fn(held mapState) col.Vec<place> { col.CloneVec(held.markers) }) }
+
+fn setMapMarkers(list col.Vec<place>) void {
+    chart.Edit(fn(&held mapState) void capture(list) { held.markers = col.CloneVec(list) })
+}
+
+fn mapPath() col.Vec<f64> { chart.With(fn(held mapState) col.Vec<f64> { copyReals(held.path) }) }
+
+/// Draws a route; an empty list draws none.
+fn setMapPath(points col.Vec<f64>) void { chart.Edit(fn(&held mapState) void capture(points) { held.path = copyReals(points) }) }
+
+fn setMapLocation(where location) void {
+    chart.Edit(fn(&held mapState) void capture(where) {
+        held.located = true
+        held.location = where
+    })
+}
+
+fn mapLocation() Option<location> {
+    chart.With(fn(held mapState) Option<location> {
+        if !held.located return .None
+        .Some(held.location)
+    })
+}
+
+fn setMapInset(inset f64) void { chart.Edit(fn(&held mapState) void capture(inset) { held.leftInset = inset }) }
+
+fn mapCenter() point { centerOf(mapCamera()) }
+
+fn centerOf(sight camera) point { point { latitude = yToLatitude(sight.y, sight.zoom) longitude = xToLongitude(sight.x, sight.zoom) } }
+
+fn cameraAt(latitude f64, longitude f64, zoom f64) camera {
+    camera { zoom = zoom x = longitudeToX(longitude, zoom) y = latitudeToY(latitude, zoom) }
+}
+
+/// The remainder of a division, never negative.
+fn wrapped(value f64, size f64) f64 { value - reals.Floor(value / size) * size }
+
+fn wrapCamera(sight camera) camera {
+    const world = worldSide(sight.zoom)
+    camera { zoom = sight.zoom x = wrapped(sight.x, world) y = reals.Clamped(sight.y, 0.0, world) }
+}
+
+fn limitedZoom(zoom f64) f64 { reals.Clamped(zoom, 1.0, currentSource().maximum) }
+
+fn setMapCenter(latitude f64, longitude f64, zoom f64) void { moveCamera(cameraAt(latitude, longitude, limitedZoom(zoom))) }
+
+/// Gives the point of the world under a pixel.
+fn pointUnder(x f64, y f64) point {
+    const sight = mapCamera()
+    const worldX = sight.x + x - mapWidth() / 2.0
+    const worldY = sight.y + y - mapHeight() / 2.0
+    var longitude = xToLongitude(worldX, sight.zoom)
+    while longitude < -180.0 { longitude += 360.0 }
+    while longitude > 180.0 { longitude -= 360.0 }
+    point { latitude = yToLatitude(worldY, sight.zoom) longitude = longitude }
+}
+
+struct pixel {
+    x f64
+    y f64
+}
+
+/// Gives the pixel of a point of the world.
+fn pixelOf(sight camera, latitude f64, longitude f64, width f64, height f64) pixel {
+    const world = worldSide(sight.zoom)
+    var across = longitudeToX(longitude, sight.zoom) - sight.x
+    if across > world / 2.0 { across -= world }
+    if across < 0.0 - world / 2.0 { across += world }
+    pixel { x = width / 2.0 + across y = height / 2.0 + latitudeToY(latitude, sight.zoom) - sight.y }
+}
+
+fn zoomAround(zoom f64, x f64, y f64) void {
+    const next = limitedZoom(zoom)
+    if next == mapZoom() return
+    const kept = pointUnder(x, y)
+    moveCamera(wrapCamera(camera {
+        zoom = next
+        x = longitudeToX(kept.longitude, next) - (x - mapWidth() / 2.0)
+        y = latitudeToY(kept.latitude, next) - (y - mapHeight() / 2.0)
+    }))
+}
+
+fn panMap(x f64, y f64) void {
+    const sight = mapCamera()
+    moveCamera(wrapCamera(camera { zoom = sight.zoom x = sight.x + x y = sight.y + y }))
+}
+
+fn stopGliding() void {
+    const running = chart.Edit(fn(&held mapState) u32 {
+        const armed u32 = held.kinetic
+        held.kinetic = 0
+        armed
+    })
+    const widget = mapWidget() else { return }
+    if running != 0 { widget.RemoveTickCallback(running) }
+}
+
+/// Lets the map slide on after a quick drag, slower and slower.
+fn startGliding() void {
+    stopGliding()
+    const widget = mapWidget() else { return }
+    chart.Edit(fn(&held mapState) void { held.glide = gio.GetMonotonicTime() })
+    const running = widget.AddTickCallback(fn(clock sit.FrameClock) bool {
+        const now = clock.GetFrameTime()
+        const sight = chart.Edit(fn(&held mapState) camera capture(now) {
+            const elapsed = reals.Of(now - held.glide) / 1000000.0
+            held.glide = now
+            const slower = num.Pow(0.04, elapsed)
+            const moved = camera {
+                zoom = held.sight.zoom x = held.sight.x - held.drag.speedX * elapsed y = held.sight.y - held.drag.speedY * elapsed
+            }
+            held.drag.speedX = held.drag.speedX * slower
+            held.drag.speedY = held.drag.speedY * slower
+            moved
+        })
+        moveCamera(wrapCamera(sight))
+        chart.Edit(fn(&held mapState) bool {
+            if reals.Abs(held.drag.speedX) + reals.Abs(held.drag.speedY) >= 20.0 return true
+            held.kinetic = 0
+            false
+        })
+    })
+    chart.Edit(fn(&held mapState) void capture(running) { held.kinetic = running })
+}
+
+fn mapFlying() bool { chart.With(fn(held mapState) bool { held.flight != 0 }) }
+
+fn stopFlying() void {
+    const running = chart.Edit(fn(&held mapState) u32 {
+        const armed u32 = held.flight
+        held.flight = 0
+        armed
+    })
+    const widget = mapWidget() else { return }
+    if running != 0 { widget.RemoveTickCallback(running) }
+}
+
+/// Runs a movement; step gets how much of the time has passed, from 0 to 1.
+fn startMovement(plan movement, duration f64, $step fn(movement, f64) void) void {
+    stopFlying()
+    const widget = mapWidget() else { return }
+    chart.Edit(fn(&held mapState) void capture(plan) { held.moving = plan })
+    const running = widget.AddTickCallback(fn(clock sit.FrameClock) bool capture(duration, $step) {
+        const now = clock.GetFrameTime()
+        const plan = chart.Edit(fn(&held mapState) movement capture(now) {
+            if held.moving.begun < 0 { held.moving.begun = now }
+            held.moving
+        })
+        const passed = reals.Smaller(1.0, reals.Of(now - plan.begun) / duration)
+        step(plan, passed)
+        if passed < 1.0 return true
+        chart.Edit(fn(&held mapState) void { held.flight = 0 })
+        false
+    })
+    chart.Edit(fn(&held mapState) void capture(running) { held.flight = running })
+}
+
+/// Moves softly to a point and a zoom.
+fn flyTo(latitude f64, longitude f64, zoom f64) void {
+    stopGliding()
+    const from = mapCenter()
+    var plan = noMovement()
+    plan.zoom = mapZoom()
+    plan.latitude = from.latitude
+    plan.longitude = from.longitude
+    plan.targetZoom = limitedZoom(zoom)
+    plan.targetLatitude = latitude
+    plan.targetLongitude = longitude
+    startMovement(plan, 450000.0, fn(plan movement, passed f64) void {
+        const left = 2.0 - 2.0 * passed
+        const eased = if passed < 0.5 { 2.0 * passed * passed } else { 1.0 - left * left / 2.0 }
+        const between = plan.zoom + (plan.targetZoom - plan.zoom) * eased
+        moveCamera(cameraAt(plan.latitude + (plan.targetLatitude - plan.latitude) * eased,
+            plan.longitude + (plan.targetLongitude - plan.longitude) * eased, between))
+    })
+}
+
+fn animateZoom(target f64, x f64, y f64) void {
+    var plan = noMovement()
+    plan.zoom = mapZoom()
+    plan.targetZoom = limitedZoom(target)
+    plan.pixelX = x
+    plan.pixelY = y
+    startMovement(plan, 220000.0, fn(plan movement, passed f64) void {
+        const left = 1.0 - passed
+        zoomAround(plan.zoom + (plan.targetZoom - plan.zoom) * (1.0 - left * left * left), plan.pixelX, plan.pixelY)
+    })
+}
+
+fn zoomMapIn() void { animateZoom(reals.Rounded(mapZoom()) + 1.0, mapWidth() / 2.0, mapHeight() / 2.0) }
+
+fn zoomMapOut() void { animateZoom(reals.Rounded(mapZoom()) - 1.0, mapWidth() / 2.0, mapHeight() / 2.0) }
+
+/// Moves until a whole area is in sight.
+fn fitMap(south f64, west f64, north f64, east f64) void {
+    const inset = chart.With(fn(held mapState) f64 { held.leftInset })
+    const width = reals.Larger(mapWidth() - inset, 300.0)
+    const height = reals.Larger(mapHeight(), 300.0)
+    var zoom = reals.Smaller(currentSource().maximum, 18.0)
+    while zoom > 1.0 {
+        const across = longitudeToX(east, zoom) - longitudeToX(west, zoom)
+        const down = latitudeToY(south, zoom) - latitudeToY(north, zoom)
+        if across < width * 0.8 && down < height * 0.7 break
+        zoom -= 0.25
+    }
+    zoom = reals.Floor(zoom * 4.0) / 4.0
+    const x = (longitudeToX(west, zoom) + longitudeToX(east, zoom)) / 2.0 - inset / 2.0
+    const y = (latitudeToY(south, zoom) + latitudeToY(north, zoom)) / 2.0
+    flyTo(yToLatitude(y, zoom), xToLongitude(x, zoom), zoom)
+}
+
+fn setMapSource(id String) void {
+    useTileSource(id)
+    const most = currentSource().maximum
+    if mapZoom() > most { zoomAround(most, mapWidth() / 2.0, mapHeight() / 2.0) }
+    redrawMap()
+}
+
+/// Makes the map; there is one, in the only window.
+fn newMapView(source String) sit.CustomWidget {
+    const widget = sit.NewCustomWidget("widget")
+    widget.AddCssClass("maps-view")
+    widget.SetFocusable(true)
+    widget.SetOverflow(.Hidden)
+    chart.Edit(fn(&held mapState) void capture(widget) {
+        held = emptyMap()
+        held.widget = .Some(widget)
+    })
+    useTileSource(source)
+    placeCamera(cameraAt(41.9, 12.5, 5.0))
+    widget.OnMeasure(fn(orientation sit.Orientation, size i32) sit.CustomMeasure {
+        discard orientation
+        discard size
+        sit.CustomMeasure { Minimum = 100 Natural = 800 MinimumBaseline = -1 NaturalBaseline = -1 }
+    })
+    widget.OnDraw(fn(snapshot sit.Snapshot, width i32, height i32) void capture(widget) {
+        drawTiles(snapshot, num.Real(width), num.Real(height))
+        snapshot.AppendCairo(0.0, 0.0, num.Real(width), num.Real(height), fn(canvas sit.Canvas) void capture(widget, width, height) {
+            drawOverlay(canvas, widget, num.Real(width), num.Real(height))
+        })
+    })
+    addDrag(widget)
+    addClicks(widget)
+    addZooming(widget)
+    addMapKeys(widget)
+    widget
+}
+
+fn addDrag(widget sit.CustomWidget) void {
+    const target = widget.AsWidget()
+    const drag = sit.NewGestureDrag()
+    discard drag.OnDragBegin(fn(x f64, y f64) void capture(target) {
+        discard x
+        discard y
+        stopGliding()
+        chart.Edit(fn(&held mapState) void {
+            held.drag = dragging {
+                x = held.sight.x y = held.sight.y speedX = 0.0 speedY = 0.0 moment = gio.GetMonotonicTime() lastX = 0.0 lastY = 0.0
+            }
+        })
+        discard target.GrabFocus()
+    })
+    discard drag.OnDragUpdate(fn(x f64, y f64) void {
+        const now = gio.GetMonotonicTime()
+        const sight = chart.Edit(fn(&held mapState) camera capture(x, y, now) {
+            const elapsed = reals.Of(now - held.drag.moment) / 1000000.0
+            if elapsed > 0.0 {
+                held.drag.speedX = held.drag.speedX * 0.3 + (x - held.drag.lastX) / elapsed * 0.7
+                held.drag.speedY = held.drag.speedY * 0.3 + (y - held.drag.lastY) / elapsed * 0.7
+            }
+            held.drag.moment = now
+            held.drag.lastX = x
+            held.drag.lastY = y
+            camera { zoom = held.sight.zoom x = held.drag.x - x y = held.drag.y - y }
+        })
+        moveCamera(wrapCamera(sight))
+    })
+    discard drag.OnDragEnd(fn(x f64, y f64) void {
+        discard x
+        discard y
+        const held = chart.With(fn(held mapState) dragging { held.drag })
+        if gio.GetMonotonicTime() - held.moment > 80000 return
+        if reals.Abs(held.speedX) + reals.Abs(held.speedY) > 200.0 { startGliding() }
+    })
+    widget.AddController(drag)
+}
+
+fn addClicks(widget sit.CustomWidget) void {
+    const click = sit.NewGestureClick()
+    click.SetButton(0)
+    discard click.OnReleased(fn(count i32, x f64, y f64) void capture(click) {
+        const moved = chart.Edit(fn(&held mapState) bool {
+            if reals.Abs(held.drag.lastX) + reals.Abs(held.drag.lastY) <= 4.0 return false
+            held.drag.lastX = 0.0
+            held.drag.lastY = 0.0
+            true
+        })
+        if moved return
+        const button = click.GetCurrentButton()
+        if count == 2 && button == 1 {
+            animateZoom(reals.Rounded(mapZoom()) + 1.0, x, y)
+            return
+        }
+        match markerUnder(x, y) {
+            Some(found): {
+                markerSelected(found)
+                return
+            }
+            None: {}
+        }
+        if button != 3 return
+        const here = pointUnder(x, y)
+        pointSelected(here.latitude, here.longitude)
+    })
+    widget.AddController(click)
+    const press = sit.NewGestureLongPress()
+    discard press.OnPressed(fn(x f64, y f64) void {
+        const here = pointUnder(x, y)
+        pointSelected(here.latitude, here.longitude)
+    })
+    widget.AddController(press)
+}
+
+fn markerUnder(x f64, y f64) Option<place> {
+    const sight = mapCamera()
+    const width = mapWidth()
+    const height = mapHeight()
+    const list = mapMarkers()
+    var index = 0
+    while index < list.Len() {
+        const marker = col.At(list, index)
+        index += 1
+        const at = pixelOf(sight, marker.latitude, marker.longitude, width, height)
+        if reals.Abs(x - at.x) < 14.0 && y > at.y - 34.0 && y < at.y + 4.0 return .Some(marker)
+    }
+    .None
+}
+
+fn pointerPixel() pixel { chart.With(fn(held mapState) pixel { pixel { x = held.pointerX y = held.pointerY } }) }
+
+fn addZooming(widget sit.CustomWidget) void {
+    const wheel = sit.NewEventControllerScroll(sit.EventControllerScrollFlagsVertical() | sit.EventControllerScrollFlagsDiscrete())
+    discard wheel.OnScroll(fn(x f64, y f64) bool {
+        discard x
+        stopGliding()
+        const pointer = pointerPixel()
+        animateZoom(reals.Rounded(mapZoom()) + (if y < 0.0 { 1.0 } else { -1.0 }), pointer.x, pointer.y)
+        true
+    })
+    widget.AddController(wheel)
+    const smooth = sit.NewEventControllerScroll(sit.EventControllerScrollFlagsBothAxes())
+    discard smooth.OnScroll(fn(x f64, y f64) bool capture(smooth) {
+        discard x
+        const wheeled = match smooth.GetUnit() {
+            Wheel: true
+            Surface: false
+        }
+        if wheeled return false
+        const pointer = pointerPixel()
+        zoomAround(mapZoom() - y * 0.01, pointer.x, pointer.y)
+        true
+    })
+    widget.AddController(smooth)
+    const motion = sit.NewEventControllerMotion()
+    discard motion.OnMotion(fn(x f64, y f64) void {
+        chart.Edit(fn(&held mapState) void capture(x, y) {
+            held.pointerX = x
+            held.pointerY = y
+        })
+    })
+    widget.AddController(motion)
+    const pinch = sit.NewGestureZoom()
+    discard pinch.OnBegin(fn(sequence sit.EventSequence) void {
+        discard sequence
+        chart.Edit(fn(&held mapState) void { held.pinchZoom = held.sight.zoom })
+    })
+    discard pinch.OnScaleChanged(fn(scale f64) void capture(pinch) {
+        const middle = pinch.GetBoundingBoxCenter() else { return }
+        const begun = chart.With(fn(held mapState) f64 { held.pinchZoom })
+        zoomAround(begun + num.Log2(scale), middle.X, middle.Y)
+    })
+    widget.AddController(pinch)
+}
+
+fn addMapKeys(widget sit.CustomWidget) void {
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(key u32, code u32, state u32) bool {
+        discard code
+        discard state
+        mapKey(key)
+    })
+    widget.AddController(keys)
+}
+
+fn mapKey(key u32) bool {
+    if key == sit.KeyLeft() {
+        panMap(-120.0, 0.0)
+        return true
+    }
+    if key == sit.KeyRight() {
+        panMap(120.0, 0.0)
+        return true
+    }
+    if key == sit.KeyUp() {
+        panMap(0.0, -120.0)
+        return true
+    }
+    if key == sit.KeyDown() {
+        panMap(0.0, 120.0)
+        return true
+    }
+    if key == 43 || key == 61 || key == sit.KeyKP_Add() {
+        zoomMapIn()
+        return true
+    }
+    if key == 45 || key == sit.KeyKP_Subtract() {
+        zoomMapOut()
+        return true
+    }
+    false
+}
+
+/// A tile of the grid in sight and how far it is from the middle.
+struct gridTile {
+    x i32
+    y i32
+    away f64
+}
+
+fn powerOfTwo(exponent i32) i32 {
+    var value = 1
+    var left = exponent
+    while left > 0 {
+        value = value * 2
+        left -= 1
+    }
+    value
+}
+
+fn wrappedIndex(value i32, count i32) i32 { ((value % count) + count) % count }
+
+fn drawTiles(snapshot sit.Snapshot, width f64, height f64) void {
+    match sit.ParseRgba("#e8e4dc") {
+        Some(ground): snapshot.AppendColor(ground, 0.0, 0.0, width, height)
+        None: {}
+    }
+    const sight = mapCamera()
+    const level = whole(reals.Clamped(reals.Floor(sight.zoom + 0.0001), 0.0, currentSource().maximum))
+    const scale = num.Pow(2.0, sight.zoom - num.Real(level))
+    const side = tileSide()
+    const count = powerOfTwo(level)
+    const left = sight.x / scale - width / 2.0 / scale
+    const top = sight.y / scale - height / 2.0 / scale
+    const firstX = whole(reals.Floor(left / side))
+    const firstY = whole(reals.Floor(top / side))
+    const lastX = whole(reals.Floor((left + width / scale) / side))
+    const lastY = whole(reals.Floor((top + height / scale) / side))
+    resetTileQueue()
+    const middleX = num.Real(firstX + lastX) / 2.0
+    const middleY = num.Real(firstY + lastY) / 2.0
+    var order = col.NewVec<gridTile>()
+    var y = firstY
+    while y <= lastY {
+        var x = firstX
+        while x <= lastX {
+            const across = num.Real(x) - middleX
+            const down = num.Real(y) - middleY
+            order.Push(gridTile { x = x y = y away = across * across + down * down })
+            x += 1
+        }
+        y += 1
+    }
+    order.Sort(fn(first gridTile, second gridTile) i32 {
+        if first.away < second.away return 1
+        if first.away > second.away return -1
+        0
+    })
+    const source = currentSourceId()
+    const drawn = tileSide() * scale
+    order.Each(fn(index i32, tile gridTile) void capture(snapshot, source, level, count, side, left, top, scale, drawn) {
+        discard index
+        if tile.y < 0 || tile.y >= count return
+        const x = reals.Floor((num.Real(tile.x) * side - left) * scale)
+        const y = reals.Floor((num.Real(tile.y) * side - top) * scale)
+        drawTile(snapshot, source, level, wrappedIndex(tile.x, count), tile.y, x, y, drawn)
+    })
+}
+
+fn drawTile(snapshot sit.Snapshot, source String, level i32, column i32, row i32, x f64, y f64, drawn f64) void {
+    const covered = reals.Ceil(drawn + 0.5)
+    match wantTile(tileKey(source, level, column, row)) {
+        Some(texture): {
+            snapshot.AppendScaledTexture(texture, .Bilinear, x, y, covered, covered)
+            return
+        }
+        None: {}
+    }
+    var up = 1
+    while up <= 4 && level - up >= 0 {
+        const parts = powerOfTwo(up)
+        const parent = tileInMemory(tileKey(source, level - up, column / parts, row / parts)) else {
+            up += 1
+            continue
+        }
+        snapshot.PushClip(x, y, covered, covered)
+        snapshot.AppendScaledTexture(parent, .Bilinear, x - num.Real(column % parts) * drawn, y - num.Real(row % parts) * drawn,
+            drawn * num.Real(parts), drawn * num.Real(parts))
+        snapshot.Pop()
+        return
+    }
+}
+
+fn accentColor(widget sit.CustomWidget) sit.Rgba {
+    const themed = widget.LookupColor("accent_bg_color")
+    match themed {
+        Some(found): found
+        None: sit.Rgba { Red = 0.2078 Green = 0.5176 Blue = 0.8941 Alpha = 1.0 }
+    }
+}
+
+fn drawOverlay(canvas sit.Canvas, widget sit.CustomWidget, width f64, height f64) void {
+    const accent = accentColor(widget)
+    const sight = mapCamera()
+    drawRoute(canvas, sight, accent, width, height)
+    match mapLocation() {
+        Some(here): drawLocation(canvas, sight, here, accent, width, height)
+        None: {}
+    }
+    mapMarkers().Each(fn(index i32, marker place) void capture(canvas, sight, accent, width, height) {
+        discard index
+        drawPin(canvas, pixelOf(sight, marker.latitude, marker.longitude, width, height), false, accent)
+    })
+    match mapPin() {
+        Some(found): drawPin(canvas, pixelOf(sight, found.latitude, found.longitude, width, height), true, accent)
+        None: {}
+    }
+    peerViews().Each(fn(index i32, peer peerView) void capture(canvas, widget, sight, width, height) {
+        discard index
+        drawPeer(canvas, widget, peer, pixelOf(sight, peer.latitude, peer.longitude, width, height))
+    })
+    drawScale(canvas, widget, sight, height)
+}
+
+fn drawRoute(canvas sit.Canvas, sight camera, accent sit.Rgba, width f64, height f64) void {
+    const points = mapPath()
+    if points.Len() < 4 return
+    canvas.NewPath()
+    var index = 0
+    while index + 1 < points.Len() {
+        const at = pixelOf(sight, col.RealAt(points, index), col.RealAt(points, index + 1), width, height)
+        if index == 0 { canvas.MoveTo(at.x, at.y) } else { canvas.LineTo(at.x, at.y) }
+        index += 2
+    }
+    canvas.SetLineJoin(.Round)
+    canvas.SetLineCap(.Round)
+    canvas.SetSourceRgba(1.0, 1.0, 1.0, 0.9)
+    canvas.SetLineWidth(9.0)
+    canvas.StrokePreserve()
+    canvas.SetSourceRgba(accent.Red * 0.85, accent.Green * 0.85, accent.Blue * 0.85, 1.0)
+    canvas.SetLineWidth(6.0)
+    canvas.Stroke()
+    const start = pixelOf(sight, col.RealAt(points, 0), col.RealAt(points, 1), width, height)
+    canvas.Arc(start.x, start.y, 6.0, 0.0, 2.0 * num.Pi())
+    canvas.SetSourceRgb(1.0, 1.0, 1.0)
+    canvas.FillPreserve()
+    canvas.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 1.0)
+    canvas.SetLineWidth(3.0)
+    canvas.Stroke()
+}
+
+fn drawLocation(canvas sit.Canvas, sight camera, here location, accent sit.Rgba, width f64, height f64) void {
+    const at = pixelOf(sight, here.latitude, here.longitude, width, height)
+    const radius = here.accuracy / metersPerPixel(here.latitude, sight.zoom)
+    if radius > 12.0 {
+        canvas.Arc(at.x, at.y, reals.Smaller(radius, 2000.0), 0.0, 2.0 * num.Pi())
+        canvas.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 0.15)
+        canvas.Fill()
+    }
+    canvas.Arc(at.x, at.y, 9.0, 0.0, 2.0 * num.Pi())
+    canvas.SetSourceRgb(1.0, 1.0, 1.0)
+    canvas.Fill()
+    canvas.Arc(at.x, at.y, 6.0, 0.0, 2.0 * num.Pi())
+    canvas.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 1.0)
+    canvas.Fill()
+}
+
+fn pinOutline(canvas sit.Canvas, radius f64, tip f64) void {
+    canvas.MoveTo(0.0, 0.0)
+    canvas.CurveTo(0.0 - radius * 0.4, 0.0 - tip * 0.45, 0.0 - radius, radius * 1.1 - tip, 0.0 - radius, radius - tip)
+    canvas.Arc(0.0, radius - tip, radius, num.Pi(), 2.0 * num.Pi())
+    canvas.CurveTo(radius, radius * 1.1 - tip, radius * 0.4, 0.0 - tip * 0.45, 0.0, 0.0)
+    canvas.ClosePath()
+}
+
+fn drawPin(canvas sit.Canvas, at pixel, big bool, accent sit.Rgba) void {
+    const radius = if big { 12.0 } else { 8.0 }
+    const tip = if big { 32.0 } else { 22.0 }
+    canvas.Save()
+    canvas.Translate(at.x, at.y)
+    pinOutline(canvas, radius, tip)
+    canvas.SetSourceRgba(0.0, 0.0, 0.0, 0.25)
+    canvas.Save()
+    canvas.Translate(1.0, 2.0)
+    canvas.FillPreserve()
+    canvas.Restore()
+    canvas.NewPath()
+    pinOutline(canvas, radius, tip)
+    if big { canvas.SetSourceRgb(0.88, 0.11, 0.14) } else { canvas.SetSourceRgba(accent.Red, accent.Green, accent.Blue, 1.0) }
+    canvas.FillPreserve()
+    canvas.SetSourceRgba(1.0, 1.0, 1.0, 0.9)
+    canvas.SetLineWidth(1.5)
+    canvas.Stroke()
+    canvas.Arc(0.0, radius - tip, radius * 0.38, 0.0, 2.0 * num.Pi())
+    canvas.SetSourceRgb(1.0, 1.0, 1.0)
+    canvas.Fill()
+    canvas.Restore()
+}
+
+fn drawPeer(canvas sit.Canvas, widget sit.CustomWidget, peer peerView, at pixel) void {
+    const color = peer.color
+    canvas.Arc(at.x, at.y, 18.0, 0.0, 2.0 * num.Pi())
+    canvas.SetSourceRgba(color.Red, color.Green, color.Blue, 0.18)
+    canvas.FillPreserve()
+    canvas.SetSourceRgba(color.Red, color.Green, color.Blue, 0.9)
+    canvas.SetLineWidth(2.5)
+    canvas.Stroke()
+    var layout = widget.CreatePangoLayout(peer.name)
+    var font = sit.NewFontDescription()
+    font.SetFamily("Sans")
+    font.SetWeight(.Bold)
+    font.SetAbsoluteSize(11.0 * 1024.0)
+    layout.SetFontDescription(font)
+    const size = layout.PixelSize()
+    const x = at.x + 14.0
+    const y = at.y - 30.0
+    const width = num.Real(size.Width) + 12.0
+    const height = num.Real(size.Height) + 6.0
+    const radius = height / 2.0
+    canvas.NewSubPath()
+    canvas.Arc(x + width - radius, y + radius, radius, 0.0 - num.Pi() / 2.0, num.Pi() / 2.0)
+    canvas.Arc(x + radius, y + radius, radius, num.Pi() / 2.0, 3.0 * num.Pi() / 2.0)
+    canvas.ClosePath()
+    canvas.SetSourceRgba(color.Red, color.Green, color.Blue, 1.0)
+    canvas.Fill()
+    canvas.SetSourceRgb(1.0, 1.0, 1.0)
+    canvas.MoveTo(x + 6.0, y + 3.0)
+    sit.ShowLayout(canvas, &layout)
+}
+
+/// The round length shown by the scale for a wanted one.
+fn niceLength(target f64, metric bool) f64 {
+    const size = num.Pow(10.0, reals.Floor(num.Log10(target)))
+    const share = target / size
+    var nice = size
+    if share >= 2.0 { nice = 2.0 * size }
+    if share >= 5.0 { nice = 5.0 * size }
+    if !metric && nice >= 5280.0 { nice = reals.Rounded(nice / 5280.0) * 5280.0 }
+    nice
+}
+
+fn scaleText(length f64, metric bool) String {
+    if metric return formatDistance(length)
+    if length >= 5280.0 return i18n.Fill1(tr("%d mi"), number(whole(length / 5280.0)))
+    i18n.Fill1(tr("%d ft"), number(whole(length)))
+}
+
+fn drawScale(canvas sit.Canvas, widget sit.CustomWidget, sight camera, height f64) void {
+    const perPixel = metersPerPixel(centerOf(sight).latitude, sight.zoom)
+    const metric = usesMeters()
+    const unit = if metric { 1.0 } else { 0.3048 }
+    const nice = niceLength(110.0 * perPixel / unit, metric)
+    const length = nice * unit / perPixel
+    const x = 16.0
+    const y = height - 22.0
+    canvas.SetSourceRgba(1.0, 1.0, 1.0, 0.8)
+    canvas.Rectangle(x - 6.0, y - 16.0, length + 12.0, 24.0)
+    canvas.Fill()
+    canvas.SetSourceRgba(0.2, 0.2, 0.2, 1.0)
+    canvas.SetLineWidth(2.0)
+    canvas.MoveTo(x, y - 4.0)
+    canvas.LineTo(x, y)
+    canvas.LineTo(x + length, y)
+    canvas.LineTo(x + length, y - 4.0)
+    canvas.Stroke()
+    var layout = widget.CreatePangoLayout(scaleText(nice, metric))
+    var font = sit.NewFontDescription()
+    font.SetFamily("Sans")
+    font.SetAbsoluteSize(10.5 * 1024.0)
+    layout.SetFontDescription(font)
+    canvas.MoveTo(x + 2.0, y - 16.0)
+    sit.ShowLayout(canvas, &layout)
+}

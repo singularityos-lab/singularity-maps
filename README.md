@@ -9,9 +9,9 @@ Maps for the [Singularity Desktop Environment](https://github.com/singularityos-
 ## Requirements
 
 - [Meson](https://mesonbuild.com/) ≥ 1.0
-- [Vala](https://vala.dev/) compiler
-- GTK4, libgee-0.8, libsoup-3.0, json-glib-1.0
-- [libsingularity](https://github.com/singularityos-lab/libsingularity)
+- [Foundation](https://github.com/mirkobrombin/foundation) compiler
+- [SIT](https://github.com/singularityos-lab/sit)
+- [libsinty](https://github.com/singularityos-lab/libsinty)
 
 ## Build & Install
 

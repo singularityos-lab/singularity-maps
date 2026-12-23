@@ -1,0 +1,234 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.format
+import std.text
+
+fn planKind() String { "Map" }
+
+/// Where another person looks on the map.
+struct peerView implements col.Cloner<peerView> {
+    name String
+    latitude f64
+    longitude f64
+    color sit.Rgba
+
+    fn Clone(self) peerView {
+        peerView { name = text.Copy(self.name) latitude = self.latitude longitude = self.longitude color = self.color }
+    }
+}
+
+/// A trip planned with other people: the shared places and the shared route.
+struct planTogether implements col.Cloner<planTogether> {
+    id u64
+    session services.CollabSession
+    record services.CollabRecord
+    placesPart services.CollabDocument
+    routePart services.CollabDocument
+    hosting bool
+    readOnly bool
+
+    fn Clone(self) planTogether {
+        planTogether {
+            id = self.id session = self.session.Clone() record = self.record.Clone() placesPart = self.placesPart.Clone()
+            routePart = self.routePart.Clone() hosting = self.hosting readOnly = self.readOnly
+        }
+    }
+
+    fn stop(self) void {
+        const ended = self.Clone()
+        self.session.Stop(fn() void capture($ended) { ended.release() })
+    }
+
+    fn release(self) void {
+        self.session.Release()
+        self.placesPart.Shared.Release()
+        self.routePart.Shared.Release()
+        self.record.Shared.Release()
+    }
+
+    fn showView(self, latitude f64, longitude f64, zoom f64) void {
+        var out = json.NewWriter(false)
+        out.BeginObject()
+        out.SetMemberName("lat")
+        out.AddDoubleValue(latitude)
+        out.SetMemberName("lon")
+        out.AddDoubleValue(longitude)
+        out.SetMemberName("z")
+        out.AddDoubleValue(zoom)
+        out.EndObject()
+        self.record.Shared.SetPresence(out.Text())
+    }
+
+    fn hasPlace(self, where place) bool { self.placesPart.Get(where.key()).IsSome() }
+
+    fn addPlace(self, where place, by String) void {
+        if self.readOnly return
+        var out = json.NewWriter(false)
+        out.BeginObject()
+        where.writeMembers(&out)
+        out.SetMemberName("by")
+        out.AddStringValue(by)
+        out.EndObject()
+        self.placesPart.Set(where.key(), out.Text())
+        planPlacesChanged(self.id)
+    }
+
+    fn removePlace(self, where place) void {
+        if self.readOnly return
+        self.placesPart.Remove(where.key())
+        planPlacesChanged(self.id)
+    }
+
+    fn places(self) col.Vec<plannedPlace> {
+        var list = col.NewVec<plannedPlace>()
+        self.placesPart.Values().Each(fn(key String, value String) void capture(&list) {
+            discard key
+            const decoded = services.CollabDecode(value) else { return }
+            var entry = decoded
+            const by = json.TakeText(&entry, "by", "")
+            list.Push(plannedPlace { place = placeFromJson($entry) by = by })
+        })
+        list.Sort(fn(first plannedPlace, second plannedPlace) i32 { gio.Utf8Collate(first.place.name, second.place.name) })
+        list
+    }
+
+    fn setRoute(self, from Option<place>, to Option<place>, mode travelMode) void {
+        if self.readOnly return
+        self.setEnd("from", from)
+        self.setEnd("to", to)
+        self.routePart.Set("mode", number(mode.index()))
+    }
+
+    fn setEnd(self, key String, where Option<place>) void {
+        match where {
+            Some(found): self.routePart.Set(key, found.toJson())
+            None: self.routePart.Remove(key)
+        }
+    }
+
+    fn routePlace(self, key String) Option<place> {
+        const kept = self.routePart.Get(key) else { return .None }
+        const decoded = services.CollabDecode(kept) else { return .None }
+        .Some(placeFromJson($decoded))
+    }
+
+    fn routeMode(self) travelMode {
+        const kept = self.routePart.Get("mode") else { return .Car }
+        if text.Equal(kept, "1") return .Bike
+        if text.Equal(kept, "2") return .Foot
+        .Car
+    }
+
+    fn hasRoute(self) bool { self.routePart.Get("from").IsSome() || self.routePart.Get("to").IsSome() }
+}
+
+/// A place of the plan and who added it.
+struct plannedPlace implements col.Cloner<plannedPlace> {
+    place place
+    by String
+
+    fn Clone(self) plannedPlace { plannedPlace { place = self.place.Clone() by = text.Copy(self.by) } }
+}
+
+@threadlocal
+var peers col.Vec<peerView> = col.NewVec<peerView>()
+
+fn peerViews() col.Vec<peerView> {
+    if attachedPlan().IsNone() return col.NewVec<peerView>()
+    peers.With(fn(held col.Vec<peerView>) col.Vec<peerView> { col.CloneVec(held) })
+}
+
+fn peerNamed(name String) Option<peerView> {
+    const list = peerViews()
+    var index = 0
+    while index < list.Len() {
+        const peer = col.At(list, index)
+        if text.Equal(peer.name, name) return .Some(peer)
+        index += 1
+    }
+    .None
+}
+
+fn forgetPeer(name String) void {
+    peers.Edit(fn(&held col.Vec<peerView>) void capture(name) {
+        var index = held.Len()
+        while index > 0 {
+            index -= 1
+            if text.Equal(col.At(held, index).name, name) { discard held.RemoveAt(index) }
+        }
+    })
+}
+
+/// Follows what another person says about their view.
+fn followPresence(who String, state String) void {
+    const decoded = services.CollabDecode(state) else { return }
+    var said = decoded
+    const latitude = said.Take("lat") else {
+        forgetPeer(who)
+        redrawMap()
+        return
+    }
+    const seen = peerView {
+        name = text.Copy(who) latitude = json.DoubleOf(latitude) longitude = takeReal(&said, "lon", 0.0)
+        color = sinty.PresenceColorsRgbaForId(who)
+    }
+    peers.Edit(fn(&held col.Vec<peerView>) void capture(seen) {
+        var index = 0
+        while index < held.Len() {
+            if text.Equal(col.At(held, index).name, seen.name) {
+                held.Put(index, seen.Clone())
+                return
+            }
+            index += 1
+        }
+        held.Push(seen.Clone())
+    })
+    redrawMap()
+}
+
+fn newPlan(title String, hosting bool, readOnly bool) planTogether {
+    const record = services.NewCollabRecord()
+    const placesPart = services.NewCollabDocument()
+    const routePart = services.NewCollabDocument()
+    record.Add("places", placesPart.Shared)
+    record.Add("route", routePart.Shared)
+    const session = services.NewCollabSession(planKind(), title, record.Shared)
+    const id = sinty.NewStateId()
+    peers.Edit(fn(&held col.Vec<peerView>) void { held.Clear() })
+    discard placesPart.ConnectChanged(fn(change services.CollabChange) void capture(id) {
+        discard change
+        planPlacesChanged(id)
+    })
+    discard routePart.ConnectChanged(fn(change services.CollabChange) void capture(id) {
+        discard change
+        if planAttached(id) { followSharedRoute() }
+    })
+    discard record.Shared.ConnectPresence(fn(presence services.CollabPresence) void { followPresence(presence.Author, presence.State) })
+    discard session.ConnectPersonJoined(fn(name String) void {
+        discard name
+        redrawMap()
+    })
+    discard session.ConnectPersonLeft(fn(name String) void {
+        forgetPeer(name)
+        redrawMap()
+    })
+    discard session.ConnectClosed(fn() void capture(id) { if planAttached(id) { dropPlan() } })
+    planTogether {
+        id = id session = session record = record placesPart = placesPart routePart = routePart hosting = hosting readOnly = readOnly
+    }
+}
+
+/// Enters a plan another person shares.
+fn joinPlan(session String, title String, snapshot String, role String, from String) void {
+    const plan = newPlan(title, false, role == "view")
+    plan.record.Shared.Load(snapshot)
+    plan.session.Join(session, from)
+    discard mainWindow()
+    attachPlan(plan)
+}

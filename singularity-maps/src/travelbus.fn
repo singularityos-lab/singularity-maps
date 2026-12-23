@@ -1,0 +1,84 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import std.text
+
+fn travelInterface() String { "dev.sinty.Maps1" }
+
+fn travelXml() String {
+    "<node><interface name=\"dev.sinty.Maps1\"><method name=\"TravelTime\">" +
+    "<arg type=\"s\" name=\"destination\" direction=\"in\"/><arg type=\"s\" name=\"mode\" direction=\"in\"/>" +
+    "<arg type=\"d\" name=\"seconds\" direction=\"out\"/><arg type=\"d\" name=\"meters\" direction=\"out\"/>" +
+    "<arg type=\"s\" name=\"place\" direction=\"out\"/></method></interface></node>"
+}
+
+@threadlocal
+var travelExport Option<own sinty.Export> = .None
+
+/// Offers the travel time to a place to other applications.
+fn exportTravel(bus sinty.Bus) void {
+    const made = bus.Export("/dev/sinty/maps/Travel", travelXml(), travelInterface(), fn(call sinty.Invocation, parameters sinty.Variant) void {
+        if !text.Equal(call.Method, "TravelTime") {
+            call.FailUnknownMethod()
+            return
+        }
+        answerTravel(call, parameters.At(0).Text(), parameters.At(1).Text())
+    }) else problem {
+        sit.Warning("", "Maps: cannot export the travel times: " + problem)
+        return
+    }
+    var pending Option<own sinty.Export> = .Some($made)
+    travelExport.Edit(fn(&held Option<own sinty.Export>) void capture(&pending) { held = replace pending with .None })
+}
+
+fn withdrawTravel() void { travelExport.Edit(fn(&held Option<own sinty.Export>) void { held = .None }) }
+
+fn travelModeNamed(name String) travelMode {
+    if name == "foot" return .Foot
+    if name == "bike" return .Bike
+    .Car
+}
+
+fn answerTravel(call sinty.Invocation, destination String, mode String) void {
+    mapsHost().Hold()
+    const reply = call.DeferReply()
+    const wanted = text.Copy(destination)
+    const travelled = travelModeNamed(mode)
+    measureTravel(wanted, travelled, fn($result Result<sinty.Variant, String>) void capture($reply) {
+        reply($result)
+        mapsHost().Release()
+    })
+}
+
+fn measureTravel(destination String, mode travelMode, $done fn($Result<sinty.Variant, String>) void) void {
+    const wanted = text.Copy(destination)
+    locateDevice(fn($result Result<location, String>) void capture($done, $wanted, mode) {
+        const here = result else problem {
+            done(.Err(problem))
+            return
+        }
+        const asked = text.Copy(wanted)
+        searchPlaces(wanted, here.latitude, here.longitude, fn($result Result<col.Vec<place>, String>) void capture($done, $asked, mode, here) {
+            const found = result else problem {
+                done(.Err(problem))
+                return
+            }
+            if found.Len() == 0 {
+                done(.Err(i18n.Fill1(tr("%s was not found on the map"), asked)))
+                return
+            }
+            const to = col.At(found, 0)
+            const name = text.Copy(to.name)
+            const from = newPlace(tr("Your Location"), "", here.latitude, here.longitude)
+            findRoute(from, to, mode, fn($result Result<route, String>) void capture($done, $name) {
+                match result {
+                    Ok(way): done(.Ok(sinty.VariantTuple3(sinty.VariantDouble(way.duration), sinty.VariantDouble(way.distance), sinty.VariantText(name))))
+                    Err(problem): done(.Err($problem))
+                }
+            })
+        })
+    })
+}

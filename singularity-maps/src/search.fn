@@ -1,0 +1,178 @@
+package main
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sinty.services as services
+import sit
+import std.text
+import texts
+
+/// The answers of the desktop search kept while Maps runs.
+struct searchMemory {
+    generation u32
+    places col.Map<place>
+}
+
+@threadlocal
+var searched searchMemory = searchMemory { generation = 0 places = col.NewMap<place>() }
+
+fn characters(value String) i32 {
+    var count = 0
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const unit = texts.ByteAt(value, index)
+        if unit < 128 || unit >= 192 { count += 1 }
+        index += 1
+    }
+    count
+}
+
+/// Reads the place asked for, when the search starts with the word map.
+fn queryText(terms texts.List) Option<String> {
+    if terms.Len() == 0 return .None
+    const first = terms.At(0)
+    const plain = texts.Lower(first)
+    var matched = false
+    var rest = ""
+    for prefix in ["map", "maps", "mappa", "mappe", "karte", "carte", "mapa", "kaart"] {
+        if matched continue
+        if plain == prefix || plain == prefix + ":" {
+            matched = true
+            continue
+        }
+        if text.StartsWith(plain, prefix + ":") {
+            matched = true
+            rest = texts.Slice(first, text.ByteLen(prefix) + 1, text.ByteLen(first))
+        }
+    }
+    if !matched return .None
+    var words = texts.NewList()
+    if rest != "" { words.Append(text.Copy(rest)) }
+    var index = 1
+    while index < terms.Len() {
+        words.Append(terms.At(index))
+        index += 1
+    }
+    const wanted = texts.Trim(texts.Join(words, " "))
+    if characters(wanted) < 2 return .None
+    .Some(wanted)
+}
+
+/// The middle of the map when it was closed, to find near places first.
+fn savedCenter() point {
+    const nowhere = point { latitude = 0.0 longitude = 0.0 }
+    const file = keyfile.Open(statePath(), keyfile.NoFlags()) else { return nowhere }
+    const latitude = file.Double("View", "lat") else { return nowhere }
+    const longitude = file.Double("View", "lon") else { return point { latitude = latitude longitude = 0.0 } }
+    point { latitude = latitude longitude = longitude }
+}
+
+fn answerSearch(call sinty.SearchCall) void {
+    if call.Method == "GetInitialResultSet" || call.Method == "GetSubsearchResultSet" {
+        findResults(call)
+        return
+    }
+    if call.Method == "GetResultMetas" {
+        describeResults(call)
+        return
+    }
+    if call.Method == "ActivateResult" {
+        match placeForId(call.Id) {
+            Some(found): {
+                discard mainWindow()
+                showPlace(found, true)
+            }
+            None: {}
+        }
+    }
+    if call.Method == "ActivateAction" && call.Action == "copy-coordinates" {
+        match placeForId(call.Id) {
+            Some(found): {
+                sinty.ReplySearchCopy(call, formatCoordinates(found.latitude, found.longitude), false, 0)
+                return
+            }
+            None: {}
+        }
+    }
+    if call.Method == "LaunchSearch" {
+        match queryText(call.Terms) {
+            Some(wanted): searchFor(wanted)
+            None: { discard showWindow() }
+        }
+    }
+    sinty.ReplySearchDone(call)
+}
+
+fn currentGeneration() u32 { searched.With(fn(held searchMemory) u32 { held.generation }) }
+
+fn findResults(call sinty.SearchCall) void {
+    const generation = searched.Edit(fn(&held searchMemory) u32 {
+        const next = held.generation + 1
+        held.generation = next
+        next
+    })
+    const wanted = queryText(call.Terms) else {
+        sinty.ReplySearchResults(call, texts.NewList())
+        return
+    }
+    const kept = sinty.KeepSearchCall(call)
+    discard sit.AddTimeout(sit.PriorityDefault(), 450, fn() bool capture($kept, $wanted, generation) {
+        if currentGeneration() != generation {
+            sinty.ReplySearchResults(kept, texts.NewList())
+            return false
+        }
+        lookUp(kept, wanted, generation)
+        false
+    })
+}
+
+fn lookUp(call sinty.SearchCall, wanted String, generation u32) void {
+    const kept = sinty.KeepSearchCall(call)
+    const near = savedCenter()
+    searchPlaces(wanted, near.latitude, near.longitude, fn($result Result<col.Vec<place>, String>) void capture($kept, generation) {
+        var ids = texts.NewList()
+        match result {
+            Ok(found): { if currentGeneration() == generation { ids = keepResults(found) } }
+            Err(problem): sit.Debug("", "Maps search: " + problem)
+        }
+        sinty.ReplySearchResults(kept, ids)
+    })
+}
+
+fn keepResults(found col.Vec<place>) texts.List {
+    var ids = texts.NewList()
+    found.Each(fn(index i32, where place) void capture(&ids) {
+        discard index
+        const id = where.toJson()
+        searched.Edit(fn(&held searchMemory) void capture(id, where) { held.places.Set(id, where.Clone()) })
+        ids.Append(text.Copy(id))
+    })
+    ids
+}
+
+fn placeForId(id String) Option<place> {
+    const known = searched.With(fn(held searchMemory) Option<place> capture(id) { col.Get<place>(held.places, id) })
+    if known.IsSome() return known
+    const decoded = services.CollabDecode(id) else { return .None }
+    .Some(placeFromJson($decoded))
+}
+
+fn describeResults(call sinty.SearchCall) void {
+    var metas = sinty.NewSearchMetas()
+    var index = 0
+    while index < call.Ids.Len() {
+        const id = call.Ids.At(index)
+        index += 1
+        const where = placeForId(id) else { continue }
+        var parts = texts.NewList()
+        if where.category != "" { parts.Append(text.Copy(where.category)) }
+        if where.detail != "" { parts.Append(text.Copy(where.detail)) }
+        var actions = sinty.NewSearchActions()
+        actions.Add("copy-coordinates", tr("Copy Coordinates"), "edit-copy-symbolic")
+        metas.AddWithActions(sinty.SearchMeta {
+            Id = text.Copy(id) Name = text.Copy(where.name) Description = texts.Join(parts, ", ") Icon = "" Score = 0.0
+        }, &actions)
+    }
+    sinty.ReplySearchMetas(call, &metas)
+}

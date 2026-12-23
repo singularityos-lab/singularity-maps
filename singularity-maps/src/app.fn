@@ -1,0 +1,415 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit
+import sit.gio as gio
+import std.text
+import texts
+
+struct mapsState {
+    host Option<sinty.AppHost>
+    window Option<mapsWindow>
+    favorites favorites
+    dock col.Vec<sinty.DockMenu>
+    pending bool
+}
+
+@threadlocal
+var maps mapsState = mapsState {
+    host = .None window = .None favorites = favorites { places = col.NewVec<place>() path = "" }
+    dock = col.NewVec<sinty.DockMenu>() pending = false
+}
+
+fn mapsId() String { "dev.sinty.maps" }
+
+fn dockCode() u64 { 7001 }
+
+fn keepHost(host sinty.AppHost) void {
+    const kept = sinty.AppHost { Application = sinty.ApplicationHandle(host.Application) }
+    maps.Edit(fn(&held mapsState) void capture($kept) { held.host = .Some(kept) })
+}
+
+fn mapsHost() sinty.AppHost {
+    const host = maps.With(fn(held mapsState) Option<sinty.AppHost> {
+        match held.host {
+            Some(found): .Some(sinty.AppHost { Application = sinty.ApplicationHandle(found.Application) })
+            None: .None
+        }
+    }) else { panic("Maps is not running") }
+    host
+}
+
+fn currentMaps() Option<mapsWindow> { maps.With(fn(held mapsState) Option<mapsWindow> { held.window }) }
+
+fn adoptWindow(made mapsWindow) void {
+    maps.Edit(fn(&held mapsState) void capture(made) { held.window = .Some(made) })
+    const native = made.window.Window
+    discard native.OnDestroy(fn() void capture(native) {
+        const shown = currentMaps() else { return }
+        if !sameWidget(shown.window.Window.Id(), native.Id()) return
+        maps.Edit(fn(&held mapsState) void { held.window = .None })
+    })
+}
+
+fn sameWidget(first sit.WidgetId, second sit.WidgetId) bool {
+    first.Slot == second.Slot && first.Generation == second.Generation
+}
+
+/// Gives the window in front, making it when there is none.
+fn mainWindow() mapsWindow {
+    match currentMaps() {
+        Some(found): {
+            found.window.Window.Present()
+            return found
+        }
+        None: {}
+    }
+    const made = newMapsWindow(mapsHost())
+    adoptWindow(made)
+    made.window.Window.Present()
+    made
+}
+
+/// Shows the window, with the directions when the command line asked for them.
+fn showWindow() mapsWindow {
+    const asked = maps.Edit(fn(&held mapsState) bool {
+        const waiting = held.pending
+        held.pending = false
+        waiting
+    })
+    const shown = mainWindow()
+    if asked { openRoute(.None, .None) }
+    shown
+}
+
+fn favoritePlaces() col.Vec<place> { maps.With(fn(held mapsState) col.Vec<place> { col.CloneVec(held.favorites.places) }) }
+
+fn isFavorite(where place) bool { maps.With(fn(held mapsState) bool capture(where) { held.favorites.has(where) }) }
+
+fn toggleFavorite(where place) void {
+    maps.Edit(fn(&held mapsState) void capture(where) { held.favorites.toggle(where) })
+    publishDockMenu()
+}
+
+fn publishDockMenu() void {
+    const list = favoritePlaces()
+    maps.Edit(fn(&held mapsState) void capture(list) {
+        if held.dock.Len() == 0 return
+        held.dock.Edit(0, fn(&dock sinty.DockMenu) void capture(list) {
+            dock.Clear()
+            if list.Len() == 0 {
+                dock.Unpublish()
+                return
+            }
+            list.Each(fn(index i32, kept place) void capture(&dock) {
+                discard index
+                dock.AddItem(kept.key(), kept.name, "starred-symbolic")
+            })
+            dock.Publish()
+        })
+    })
+}
+
+fn openDockPlace(key String) void {
+    const list = favoritePlaces()
+    var index = 0
+    while index < list.Len() {
+        const kept = col.At(list, index)
+        index += 1
+        if !text.Equal(kept.key(), key) continue
+        discard mainWindow()
+        showPlace(kept, true)
+        return
+    }
+}
+
+fn searchFor(query String) void {
+    discard mainWindow()
+    openAddress("geo:0,0?q=" + gio.UriEscapeString(query, "", false))
+}
+
+fn openFiles(files texts.List) void {
+    discard mainWindow()
+    var index = 0
+    while index < files.Len() {
+        const address = files.At(index)
+        index += 1
+        if text.StartsWith(address, "geo:") { openAddress(address) }
+    }
+}
+
+fn mapsMenu() sit.Menu {
+    const file = sinty.MenuOf([
+        sinty.NewMenuLine(tr("Close Window"), "win.close"),
+        sinty.NewMenuLine(tr("Quit"), "app.quit")
+    ])
+    const change = sit.NewMenu()
+    change.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Copy Coordinates"), "win.copy-coordinates"),
+        sinty.NewMenuLine(tr("Copy Link"), "win.copy-link")
+    ]))
+    change.AppendSection(.None, sinty.MenuOf([sinty.NewMenuLine(tr("Find"), "win.find")]))
+    change.AppendSection(.None, sinty.MenuOf([sinty.NewMenuLine(tr("Settings"), "app.settings")]))
+    const shown = sit.NewMenu()
+    shown.AppendSection(.None, sinty.MenuOf([
+        sinty.NewMenuLine(tr("Zoom In"), "win.zoom-in"),
+        sinty.NewMenuLine(tr("Zoom Out"), "win.zoom-out")
+    ]))
+    const layers = sit.NewMenu()
+    tileSources().Each(fn(index i32, source tileSource) void capture(layers) {
+        discard index
+        layers.Append(.Some(text.Copy(source.name)), .Some("win.layer::" + source.id))
+    })
+    shown.AppendSection(.None, layers)
+    const go = sinty.MenuOf([
+        sinty.NewMenuLine(tr("My Location"), "win.locate"),
+        sinty.NewMenuLine(tr("Directions"), "win.directions"),
+        sinty.NewMenuLine(tr("Favorite Places"), "win.favorites")
+    ])
+    const menu = sit.NewMenu()
+    menu.AppendSubmenu(.Some(tr("File")), file)
+    menu.AppendSubmenu(.Some(tr("Edit")), change)
+    menu.AppendSubmenu(.Some(tr("View")), shown)
+    menu.AppendSubmenu(.Some(tr("Go")), go)
+    menu
+}
+
+fn addMapsCommands(host sinty.AppHost) void {
+    discard host.AddCommand("quit", fn() void {
+        match currentMaps() {
+            Some(found): found.window.Window.Close()
+            None: {}
+        }
+    })
+    discard host.AddCommand("settings", fn() void {
+        if !sinty.OpenAppSettings(mapsId()) { sit.Warning("", "Failed to open settings") }
+    })
+    discard host.AddCommand("directions", fn() void {
+        discard mainWindow()
+        openRoute(.None, .None)
+    })
+    const native = host.Application.Native
+    native.SetAccelsForAction("app.quit", ["<Control>q"])
+    native.SetAccelsForAction("app.settings", ["<Control>comma"])
+    native.SetAccelsForAction("win.close", ["<Control>w"])
+    native.SetAccelsForAction("win.find", ["<Control>f"])
+    native.SetAccelsForAction("win.copy-coordinates", ["<Control><Shift>c"])
+    native.SetAccelsForAction("win.zoom-in", ["<Control>plus", "<Control>equal"])
+    native.SetAccelsForAction("win.zoom-out", ["<Control>minus"])
+    native.SetAccelsForAction("win.locate", ["<Control>l"])
+    native.SetAccelsForAction("win.directions", ["<Control>d"])
+    native.SetAccelsForAction("win.favorites", ["<Control>b"])
+}
+
+fn setupStyles() void {
+    const display = sit.DisplayGetDefault() else { return }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(mapsCss())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+}
+
+struct mapsApp implements sinty.AppState<mapsApp> {
+    held bool
+
+    fn Startup(&self, host sinty.AppHost) void {
+        const file = favoritesPath()
+        maps.Edit(fn(&held mapsState) void capture(file) { held.favorites = openFavorites(file) })
+        host.AddIcons("singularity-maps/icons")
+        setupStyles()
+        host.Application.SetMenubar(mapsMenu())
+        installIntents(host)
+        addMapsCommands(host)
+        const bus = host.Application.Bus() else { return }
+        maps.Edit(fn(&held mapsState) void capture(bus, host) {
+            held.dock.Push(sinty.NewDockMenu(bus, mapsId(), host.Emitter(), dockCode()))
+        })
+        publishDockMenu()
+        exportTravel(bus)
+        exportPlans(bus)
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        if !arguments.Contains("--directions") return sinty.CommandLineRequest(arguments, directory)
+        maps.Edit(fn(&held mapsState) void { held.pending = true })
+        .Some(sinty.NewStartupRequest(.Activate, texts.NewList(), ""))
+    }
+
+    fn Message(&self, code u64, $item Option<sinty.EventItem>) void {
+        if code != dockCode() return
+        const chosen = item else { return }
+        openDockPlace(sinty.ItemText(chosen))
+    }
+
+    fn HasSearch(self) bool { true }
+
+    fn Search(&self, call sinty.SearchCall) void { answerSearch(call) }
+
+    fn Shutdown(&self) void {
+        withdrawTravel()
+        withdrawPlans()
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<mapsApp> {
+        if sinty.IsServiceRequest(request) return sinty.ServicePlan<mapsApp>("maps-1")
+        if !sinty.IsOpenRequest(request) {
+            return sinty.SingleTaskPlan<mapsApp>("maps-1", "window", .Shell,
+                fn(&state mapsApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                    context.SetWindow(.Some(showWindow().window.Window))
+                    .Ok
+                })
+        }
+        var plan = sinty.NewStartupPlan<mapsApp>(.Structured)
+        plan.Version = "maps-1"
+        var shown = sinty.MainTask<mapsApp>("window", .Shell,
+            fn(&state mapsApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                context.SetWindow(.Some(mainWindow().window.Window))
+                .Ok
+            })
+        shown.Reaches(.ShellReady)
+        plan.Add($shown)
+        const files = request.Files()
+        var opened = sinty.MainTask<mapsApp>("open-file", .Content,
+            fn(&state mapsApp, context sinty.StartupContext) Result<void, sinty.StartupError> capture($files) {
+                discard context
+                openFiles(files)
+                .Ok
+            })
+        opened.DependsOn("window")
+        opened.Reaches(.ContentReady)
+        opened.Reaches(.Interactive)
+        plan.Add($opened)
+        plan
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        if sinty.IsOpenRequest(request) {
+            openFiles(request.Files())
+            return
+        }
+        discard showWindow()
+    }
+
+    fn SaveModel(&self) sinty.Variant {
+        var empty = sinty.NewVariantBuilder("a{sv}")
+        empty.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard model
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        const shown = currentMaps() else { return "" }
+        if sameWidget(shown.window.Window.Id(), window.Id()) return "maps"
+        ""
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard window
+        saveMigration()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "maps" return .None
+        match currentMaps() {
+            Some(found): found.window.Window.Destroy()
+            None: {}
+        }
+        const made = newMapsWindow(mapsHost())
+        adoptWindow(made)
+        restoreMigration(data)
+        .Some(made.window.Window)
+    }
+}
+
+fn mapsCss() String {
+    ".maps-panel-room {\n" +
+    "    padding: 24px 10px 24px 10px;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-panel {\n" +
+    "    border-radius: 18px;\n" +
+    "    background-color: alpha(@window_bg_color, 0.97);\n" +
+    "    box-shadow: 0 8px 26px alpha(black, 0.22);\n" +
+    "}\n" +
+    "\n" +
+    ".maps-panel-scroll {\n" +
+    "    background: transparent;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-panel-body {\n" +
+    "    padding: 14px;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-panel-title {\n" +
+    "    font-weight: 800;\n" +
+    "    font-size: 17px;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-results {\n" +
+    "    background: transparent;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-results > row {\n" +
+    "    border-radius: 10px;\n" +
+    "    padding: 8px 6px;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-coords {\n" +
+    "    font-feature-settings: \"tnum\";\n" +
+    "    font-size: 13px;\n" +
+    "    opacity: 0.8;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-round {\n" +
+    "    border-radius: 99px;\n" +
+    "    min-width: 34px;\n" +
+    "    min-height: 34px;\n" +
+    "    padding: 0;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-mode {\n" +
+    "    border-radius: 99px;\n" +
+    "    padding: 4px 12px;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-mode:checked {\n" +
+    "    background-color: @hover_btn_bg;\n" +
+    "    color: @hover_btn_fg;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-route-summary {\n" +
+    "    font-weight: 800;\n" +
+    "    font-size: 17px;\n" +
+    "    margin-top: 4px;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-steps {\n" +
+    "    background: transparent;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-attribution {\n" +
+    "    font-size: 11px;\n" +
+    "    padding: 2px 8px;\n" +
+    "    margin: 0 0 4px 0;\n" +
+    "    border-radius: 8px 0 0 0;\n" +
+    "    background-color: alpha(white, 0.8);\n" +
+    "    color: #333333;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-attribution link {\n" +
+    "    color: #333333;\n" +
+    "}\n" +
+    "\n" +
+    ".maps-zoom .singularity-hover-btn {\n" +
+    "    min-width: 38px;\n" +
+    "    min-height: 38px;\n" +
+    "    border-radius: 99px;\n" +
+    "    background-color: @hover_btn_bg;\n" +
+    "    color: @hover_btn_fg;\n" +
+    "    border: 1px solid @hover_btn_border;\n" +
+    "    box-shadow: 0 4px 14px alpha(black, 0.2);\n" +
+    "}\n"
+}
