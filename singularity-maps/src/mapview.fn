@@ -86,6 +86,10 @@ fn currentSourceId() String { tiles.With(fn(held tileCache) String { text.Copy(h
 fn useTileSource(id String) void {
     tiles.Edit(fn(&held tileCache) void capture(id) {
         held.source = text.Copy(id)
+        held.memory.Each(fn(name String, tile keptTile) void {
+            discard name
+            sit.ReleasePaintable(tile.texture)
+        })
         held.memory.Clear()
         held.queue.Clear()
         held.failed.Clear()
@@ -145,7 +149,8 @@ fn rememberTile(key String, texture sit.Texture) void {
                     oldest = text.Copy(name)
                 }
             })
-            discard held.memory.Remove(oldest)
+            const gone = held.memory.Remove(oldest) else { break }
+            sit.ReleasePaintable(gone.texture)
         }
     })
 }
@@ -207,7 +212,10 @@ fn showStored(key String, data Option<own bytes.Bytes>) bool {
 
 fn showTile(key String, data bytes.Bytes) bool {
     const texture = sit.NewTextureFromBytes(data) else { return false }
-    if !belongsToSource(key) return true
+    if !belongsToSource(key) {
+        sit.ReleasePaintable(texture)
+        return true
+    }
     rememberTile(key, texture)
     redrawMap()
     true
