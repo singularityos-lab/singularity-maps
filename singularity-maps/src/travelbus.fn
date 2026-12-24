@@ -45,12 +45,26 @@ fn travelModeNamed(name String) travelMode {
 fn answerTravel(call sinty.Invocation, destination String, mode String) void {
     mapsHost().Hold()
     const reply = call.DeferReply()
+    const refuse = call.DeferFailure()
     const wanted = text.Copy(destination)
+    const asked = text.Copy(destination)
     const travelled = travelModeNamed(mode)
-    measureTravel(wanted, travelled, fn($result Result<sinty.Variant, String>) void capture($reply) {
-        reply(result)
+    measureTravel(wanted, travelled, fn($result Result<sinty.Variant, String>) void capture($reply, $refuse, $asked) {
+        match result {
+            Ok(answer): reply(.Ok($answer))
+            Err(problem): refuse(travelErrorName(problem, asked), problem)
+        }
         mapsHost().Release()
     })
+}
+
+/// The D-Bus error a failed travel time ends with: the number GIO gives to it, or the name another service answered.
+fn travelErrorName(problem String, destination String) String {
+    const prefix = "org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code"
+    if problem == noRoute() || problem == i18n.Fill1(tr("%s was not found on the map"), destination) return prefix + "1"
+    if problem == tr("Couldn't find your location.") return prefix + "24"
+    const remote = sinty.RemoteErrorName(problem) else { return prefix + "0" }
+    remote
 }
 
 fn measureTravel(destination String, mode travelMode, $done fn($Result<sinty.Variant, String>) void) void {

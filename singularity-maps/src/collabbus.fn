@@ -44,7 +44,7 @@ fn withdrawPlans() void { planExport.Edit(fn(&held Option<own sinty.Export>) voi
 
 fn receivePlace(call sinty.Invocation, payload String) void {
     const decoded = services.CollabDecode(payload) else {
-        call.Fail("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code13", "not a place")
+        call.Fail("org.gtk.GDBus.UnmappedGError.Quark._g_2dio_2derror_2dquark.Code35", "not a place")
         return
     }
     discard mainWindow()
