@@ -5,7 +5,6 @@ import sinty
 import sinty.collections as col
 import sinty.i18n as i18n
 import sinty.json as json
-import sinty.system as system
 import sinty.values
 import sit
 import sit.gio as gio
@@ -542,7 +541,7 @@ struct favorites {
             kept.writeJson(&out)
         })
         out.EndArray()
-        if !system.EnsureDirectory(gio.PathDirname(self.path)) return
+        if gio.MkdirWithParents(gio.PathDirname(self.path), 448) != 0 return
         fs.WriteTextAtomic(self.path, out.Text(), 16777216) else { return }
     }
 

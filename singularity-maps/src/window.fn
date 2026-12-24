@@ -7,7 +7,6 @@ import sinty.collections as col
 import sinty.i18n as i18n
 import sinty.numeric as num
 import sinty.services as services
-import sinty.system as system
 import sit
 import sit.gio as gio
 import std.fs
@@ -157,7 +156,7 @@ fn saveView() void {
     putSetting(&file, "lon", i18n.FormatGeneral(middle.longitude, 17))
     putSetting(&file, "zoom", i18n.FormatGeneral(mapZoom(), 17))
     putSetting(&file, "layer", currentSourceId())
-    if !system.EnsureDirectory(gio.PathDirname(statePath())) return
+    if gio.MkdirWithParents(gio.PathDirname(statePath()), 448) != 0 return
     fs.WriteTextAtomic(statePath(), file.Text(), 1048576) else { return }
 }
 
