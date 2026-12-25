@@ -55,6 +55,7 @@ if get_option('legacy_vala')
   test('maps', maps_test, env: ['MAPS_FIXTURES=' + meson.current_source_dir() / 'tests' / 'fixtures'])
 elif foundation_binary == ''
   foundationc = find_program('foundationc')
+  run_command('foundation', 'package', 'prepare', meson.current_source_dir() / 'singularity-maps', check: true)
   custom_target('singularity-maps',
     output: 'singularity-maps',
     command: [foundationc, 'build', meson.current_source_dir() / 'singularity-maps',
