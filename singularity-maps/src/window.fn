@@ -604,7 +604,7 @@ fn addToPanel(widget sit.Widget) void {
 fn clearPanel() void {
     sheet.Edit(fn(&held sheetState) void { held.routeResults = .None })
     const shown = currentMaps() else { return }
-    sinty.ClearBox(shown.panel)
+    sinty.DropChildren(shown.panel)
 }
 
 fn hidePanel() void {
@@ -1154,7 +1154,7 @@ fn computeRoute() void {
         }
         None: {}
     }
-    sinty.ClearBox(box)
+    sinty.DropChildren(box)
     const start = from else {
         box.Append(statusLabel(tr("Set start and destination, or right-click the map.")))
         return
@@ -1177,7 +1177,7 @@ fn computeRoute() void {
                 setMapPath(col.NewVec<f64>())
                 match routeBox() {
                     Some(shown): {
-                        sinty.ClearBox(shown)
+                        sinty.DropChildren(shown)
                         shown.Append(statusLabel(problem))
                     }
                     None: {}
@@ -1218,7 +1218,7 @@ fn showRoute(found route, to place, fly bool) void {
     setMapMarkers(col.NewVec<place>())
     if fly { fitMap(found.south, found.west, found.north, found.east) }
     const box = routeBox() else { return }
-    sinty.ClearBox(box)
+    sinty.DropChildren(box)
     const summary = sit.NewLabel(formatDuration(found.duration) + " · " + formatDistance(found.distance))
     summary.AddCssClass("maps-route-summary")
     summary.SetXalign(0.0)
