@@ -1,0 +1,415 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-maps\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid " onto %s"
+msgstr " su %s"
+
+#, c-format
+msgid "%d ft"
+msgstr "%d ft"
+
+#, c-format
+msgid "%d h %d min"
+msgstr "%d h %d min"
+
+#, c-format
+msgid "%d hour"
+msgid_plural "%d hours"
+msgstr[0] "%d ora"
+msgstr[1] "%d ore"
+
+#, c-format
+msgid "%d km"
+msgstr "%d km"
+
+#, c-format
+msgid "%d m"
+msgstr "%d m"
+
+#, c-format
+msgid "%d mi"
+msgstr "%d mi"
+
+#, c-format
+msgid "%d minute"
+msgid_plural "%d minutes"
+msgstr[0] "%d minuto"
+msgstr[1] "%d minuti"
+
+#, c-format
+msgid "%s away"
+msgstr "a %s da qui"
+
+#, c-format
+msgid "%s km"
+msgstr "%s km"
+
+#, c-format
+msgid "%s mi"
+msgstr "%s mi"
+
+#, c-format
+msgid "%s was not found on the map"
+msgstr "%s non è stato trovato sulla mappa"
+
+msgid "Add to Favorites"
+msgstr "Aggiungi ai preferiti"
+
+msgid "Add to Plan"
+msgstr "Aggiungi al piano"
+
+#, c-format
+msgid "Added by %s"
+msgstr "Aggiunto da %s"
+
+msgid "Address"
+msgstr "Indirizzo"
+
+#, c-format
+msgid "At the end of the road turn %s%s"
+msgstr "Alla fine della strada gira %s%s"
+
+#, c-format
+msgid "At the roundabout take the %s exit%s"
+msgstr "Alla rotonda prendi la %s uscita%s"
+
+msgid "Bar"
+msgstr "Bar"
+
+msgid "Bike"
+msgstr "Bici"
+
+msgid "Café"
+msgstr "Caffè"
+
+msgid "Car"
+msgstr "Auto"
+
+msgid "Center the map where you are"
+msgstr "Centra la mappa dove ti trovi"
+
+msgid "City"
+msgstr "Città"
+
+msgid "Clear Search"
+msgstr "Cancella ricerca"
+
+msgid "Close"
+msgstr "Chiudi"
+
+msgid "Close Window"
+msgstr "Chiudi finestra"
+
+msgid "Continue"
+msgstr "Continua"
+
+#, c-format
+msgid "Continue on %s"
+msgstr "Continua su %s"
+
+msgid "Coordinates"
+msgstr "Coordinate"
+
+msgid "Copy Coordinates"
+msgstr "Copia coordinate"
+
+msgid "Copy Link"
+msgstr "Copia link"
+
+msgid "Couldn't find your location."
+msgstr "Impossibile trovare la tua posizione."
+
+msgid "Country"
+msgstr "Paese"
+
+msgid "Directions"
+msgstr "Indicazioni"
+
+msgid "Dropped Pin"
+msgstr "Segnaposto"
+
+msgid "Edit"
+msgstr "Modifica"
+
+msgid "Empty plan."
+msgstr "Piano vuoto."
+
+msgid "Enter the roundabout"
+msgstr "Entra nella rotonda"
+
+msgid "Favorite Places"
+msgstr "Luoghi preferiti"
+
+msgid "File"
+msgstr "File"
+
+msgid "Find"
+msgstr "Trova"
+
+msgid "Find a town, an address or a shop"
+msgstr "Trova una città, un indirizzo o un negozio"
+
+msgid "From"
+msgstr "Da"
+
+msgid "Go"
+msgstr "Vai"
+
+#, c-format
+msgid "Go straight%s"
+msgstr "Vai dritto%s"
+
+#, c-format
+msgid "Go to %s's View"
+msgstr "Vai alla vista di %s"
+
+msgid "Head out"
+msgstr "Parti"
+
+#, c-format
+msgid "Head out on %s"
+msgstr "Parti su %s"
+
+msgid "Hospital"
+msgstr "Ospedale"
+
+msgid "Hotel"
+msgstr "Hotel"
+
+msgid "Invite More People…"
+msgstr "Invita altre persone…"
+
+#, c-format
+msgid "Keep %s%s"
+msgstr "Tieniti %s%s"
+
+msgid "Location"
+msgstr "Posizione"
+
+msgid "Location Not Available"
+msgstr "Posizione non disponibile"
+
+msgid "Map"
+msgstr "Mappa"
+
+msgid "Map Type"
+msgstr "Tipo di mappa"
+
+msgid "Maps"
+msgstr "Mappe"
+
+#, c-format
+msgid "Merge %s%s"
+msgstr "Immettiti %s%s"
+
+msgid "Museum"
+msgstr "Museo"
+
+msgid "My Location"
+msgstr "La mia posizione"
+
+msgid "No Places Found"
+msgstr "Nessun luogo trovato"
+
+msgid "No places match your search."
+msgstr "Nessun luogo corrisponde alla ricerca."
+
+msgid "No route was found between these places."
+msgstr "Nessun percorso trovato tra questi luoghi."
+
+msgid "No starred places"
+msgstr "Nessun luogo con la stella"
+
+msgid "Open a place and choose Add to Plan. Everyone planning with you sees it here."
+msgstr "Apri un luogo e scegli Aggiungi al piano. Chi pianifica con te lo vede qui."
+
+msgid "Open in OpenStreetMap"
+msgstr "Apri in OpenStreetMap"
+
+msgid "Park"
+msgstr "Parco"
+
+msgid "Pharmacy"
+msgstr "Farmacia"
+
+msgid "Photos Taken Here"
+msgstr "Foto scattate qui"
+
+msgid "Plan Together"
+msgstr "Pianifica insieme"
+
+msgid "Plan Together to View…"
+msgstr "Pianifica insieme, solo visione…"
+
+msgid "Plan Together…"
+msgstr "Pianifica insieme…"
+
+msgid "Quit"
+msgstr "Esci"
+
+msgid "Region"
+msgstr "Regione"
+
+msgid "Remove from Favorites"
+msgstr "Rimuovi dai preferiti"
+
+msgid "Remove from Plan"
+msgstr "Rimuovi dal piano"
+
+msgid "Restaurant"
+msgstr "Ristorante"
+
+msgid "Results"
+msgstr "Risultati"
+
+msgid "Routes by OSRM with OpenStreetMap data"
+msgstr "Percorsi di OSRM con dati di OpenStreetMap"
+
+msgid "School"
+msgstr "Scuola"
+
+msgid "Search Not Available"
+msgstr "Ricerca non disponibile"
+
+msgid "Search for a Place"
+msgstr "Cerca un luogo"
+
+msgid "Set start and destination, or right-click the map."
+msgstr "Imposta partenza e arrivo, o fai clic destro sulla mappa."
+
+msgid "Settings"
+msgstr "Impostazioni"
+
+msgid "Shared Location"
+msgstr "Posizione condivisa"
+
+msgid "Shared Plan"
+msgstr "Piano condiviso"
+
+msgid "Show My Location"
+msgstr "Mostra la mia posizione"
+
+msgid "Station"
+msgstr "Stazione"
+
+msgid "Stop Planning Together"
+msgstr "Smetti di pianificare insieme"
+
+msgid "Street"
+msgstr "Via"
+
+msgid "Supermarket"
+msgstr "Supermercato"
+
+msgid "Swap"
+msgstr "Swap"
+
+#, c-format
+msgid "Take the exit%s"
+msgstr "Prendi l'uscita%s"
+
+#, c-format
+msgid "Take the ramp%s"
+msgstr "Prendi la rampa%s"
+
+msgid "Terrain"
+msgstr "Rilievo"
+
+#, c-format
+msgid "The service answered with an error (HTTP %u)."
+msgstr "Il servizio ha risposto con un errore (HTTP %u)."
+
+msgid "To"
+msgstr "A"
+
+msgid "Town"
+msgstr "Città"
+
+msgid "Transport"
+msgstr "Trasporto"
+
+msgid "Trip Plan"
+msgstr "Piano di viaggio"
+
+msgid "Try Again"
+msgstr "Riprova"
+
+#, c-format
+msgid "Turn %s%s"
+msgstr "Gira %s%s"
+
+msgid "Turn on Location Services in Settings, or search for a place."
+msgstr "Attiva i servizi di posizione in Impostazioni, o cerca un luogo."
+
+msgid "University"
+msgstr "Università"
+
+msgid "Unnamed Place"
+msgstr "Luogo senza nome"
+
+msgid "View"
+msgstr "Visualizza"
+
+msgid "Village"
+msgstr "Paese"
+
+msgid "Walk"
+msgstr "A piedi"
+
+msgid "You have arrived"
+msgstr "Sei arrivato a destinazione"
+
+msgid "Your Location"
+msgstr "La tua posizione"
+
+msgid "Zoom In"
+msgstr "Ingrandisci"
+
+msgid "Zoom Out"
+msgstr "Riduci"
+
+msgid "around"
+msgstr "indietro"
+
+msgid "first"
+msgstr "primo"
+
+msgid "fourth"
+msgstr "quarto"
+
+msgid "left"
+msgstr "a sinistra"
+
+msgid "less than a minute"
+msgstr "meno di un minuto"
+
+msgid "right"
+msgstr "a destra"
+
+msgid "second"
+msgstr "secondo"
+
+msgid "sharp left"
+msgstr "stretto a sinistra"
+
+msgid "sharp right"
+msgstr "stretto a destra"
+
+msgid "slightly left"
+msgstr "leggermente a sinistra"
+
+msgid "slightly right"
+msgstr "leggermente a destra"
+
+msgid "straight"
+msgstr "dritto"
+
+msgid "third"
+msgstr "terzo"

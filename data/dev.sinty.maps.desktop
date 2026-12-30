@@ -1,6 +1,10 @@
 [Desktop Entry]
 Name=Maps
+Name[es]=Mapas
+Name[it]=Mappe
 Comment=Find places and plan routes
+Comment[es]=Encuentra lugares y planifica rutas
+Comment[it]=Trova luoghi e pianifica percorsi
 Exec=singularity-maps %U
 Icon=dev.sinty.maps
 Terminal=false
@@ -8,9 +12,13 @@ Type=Application
 Categories=Utility;Maps;
 MimeType=x-scheme-handler/geo;
 Keywords=map;maps;directions;route;place;location;navigation;osm;
+Keywords[es]=mapa;mapas;indicaciones;ruta;lugar;ubicación;navegación;osm;
+Keywords[it]=mappa;mappe;indicazioni;percorso;luogo;posizione;navigatore;osm;
 StartupWMClass=dev.sinty.maps
 Actions=directions;
 
 [Desktop Action directions]
 Name=Directions
+Name[es]=Indicaciones
+Name[it]=Indicazioni
 Exec=singularity-maps --directions
